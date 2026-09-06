@@ -1,5 +1,16 @@
+with cte as (
+	select a, b, c
+	FROM STG_ORDERS a
+	LEFT JOIN STG_PRINTS b
+		on a.ID = b.ORDER_ID
+		AND a.STATUS = "Complete"
+	WHERE a.ORDER_DATE BETWEEN '20260101' and '20260530'
+)
+
+
 select
 	CURRENT_DATE as analysis_date
+	,cte.b
 	,p."AREA_NAME"
 	,p."DEVELOPER_NAME"
 	,p."PROPERTY_TYPE"
@@ -39,4 +50,7 @@ FROM
 		on tbl_p.SK = dm_p.ID
 	where "IS_CURRENT"
 )p
-GROUP BY p."AREA_NAME",p."DEVELOPER_NAME",p."PROPERTY_TYPE", p."FINISHING"
+
+LEFT JOIN cte
+	on p.ID = cte.a
+GROUP BY p."AREA_NAME",p."DEVELOPER_NAME",p."PROPERTY_TYPE", p."FINISHING", cte.b

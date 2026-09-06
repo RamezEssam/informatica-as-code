@@ -21,6 +21,7 @@ query_text = read_query("query.sql")
 ast = parse_one(query_text)
 
 
+
 compiler = LogicalPlanCompiler()
 root = compiler.compile(ast)
 

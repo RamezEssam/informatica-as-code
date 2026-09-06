@@ -290,11 +290,13 @@ class LogicalPlanCompiler:
     def _compile_join(
         self,
         left: DagNode,
-        join: exp.Join
+        join: exp.Join,
+        cte_scope
     ):
 
         right = self._compile_relation(
-            join.this
+            join.this,
+            cte_scope
         )
 
         node = self.dag.add_node(
@@ -410,17 +412,26 @@ class LogicalPlanCompiler:
 
     def _compile_subquery(
         self,
-        subquery: exp.Subquery
+        subquery: exp.Subquery,
+        cte_scope
     ):
 
         return self._compile_query(
-            subquery.this
+            subquery.this,
+            cte_scope
         )
 
     def _compile_table(
         self,
-        table: exp.Table
+        table: exp.Table,
+        cte_scope
     ):
+        
+        name = table.name
+        cte_node = cte_scope.get(name.lower())
+        
+        if cte_node is not None:
+            return cte_node
 
         return self.dag.add_node(
             Op.SOURCE,
@@ -455,17 +466,19 @@ class LogicalPlanCompiler:
 
     def _compile_relation(
         self,
-        relation
+        relation,
+        cte_scope
     ):
 
         if isinstance(relation, exp.Table):
-            return self._compile_table(relation)
+            return self._compile_table(relation, cte_scope)
 
         if isinstance(relation, exp.Subquery):
-            return self._compile_subquery(relation)
+            return self._compile_subquery(relation, cte_scope)
 
         if isinstance(relation, exp.Values):
             return self._compile_values(relation)
+            
 
         raise NotImplementedError(
             f"Unsupported relation: "
@@ -478,7 +491,8 @@ class LogicalPlanCompiler:
 
     def _compile_from(
         self,
-        from_clause
+        from_clause,
+        cte_scope
     ):
 
         if from_clause is None:
@@ -494,7 +508,8 @@ class LogicalPlanCompiler:
         relation = from_clause.this
 
         return self._compile_relation(
-            relation
+            relation,
+            cte_scope
         )
 
     # ------------------------------------------------------------------
@@ -503,16 +518,32 @@ class LogicalPlanCompiler:
 
     def _compile_select(
         self,
-        select: exp.Select
+        select: exp.Select,
+        cte_scope=None
     ):
+        
+        # --------------------------------------------------------------
+        # CTE
+        # --------------------------------------------------------------
+        
+        cte_scope = dict(cte_scope or {})
+        with_clause = select.args.get("with_")
+        if with_clause:
+            for cte in with_clause.expressions:
+                cte_scope[cte.alias.lower()] = \
+                    self._compile_query(cte.this, cte_scope)
+        
 
         # --------------------------------------------------------------
         # FROM
         # --------------------------------------------------------------
-
+        
         current = self._compile_from(
-            select.args.get("from_")
+            select.args.get("from_"),
+            cte_scope
         )
+        
+
 
         # --------------------------------------------------------------
         # JOIN
@@ -522,7 +553,8 @@ class LogicalPlanCompiler:
 
             current = self._compile_join(
                 current,
-                join
+                join,
+                cte_scope
             )
 
         # --------------------------------------------------------------
@@ -641,8 +673,12 @@ class LogicalPlanCompiler:
 
     def _compile_query(
         self,
-        expression
+        expression, 
+        cte_scope=None
     ):
+        
+        if cte_scope is None:
+            cte_scope = {}
 
         if isinstance(expression, exp.Select):
             return self._compile_select(
