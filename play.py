@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from logical.compiler import LogicalPlanCompiler
+from informatica.transformer import transform_dag
 
 
 
@@ -23,6 +24,8 @@ ast = parse_one(query_text)
 
 
 compiler = LogicalPlanCompiler()
-root = compiler.compile(ast)
+dag = compiler.compile(ast)
 
-pprint.pp(root)
+transformed = transform_dag(dag)
+
+pprint.pp(transformed)

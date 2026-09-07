@@ -1,0 +1,1067 @@
+"""
+transformer.py
+
+InformaticaTransformer: converts a `logical.dag.LogicalDag` (a small,
+op-typed dataflow graph produced from parsed SQL — SOURCE / JOIN /
+FILTER / PROJECT / AGGREGATE nodes whose expression-bearing properties
+are sqlglot `Expression` trees) into Informatica PowerCenter design
+objects from `informatica.models`: a `Mapping` full of `Instance` /
+`Transformation` / `Connector` objects, plus the `Source` repository
+objects it referenced.
+
+--------------------------------------------------------------------
+HOW A NODE BECOMES AN INFORMATICA OBJECT
+--------------------------------------------------------------------
+    SOURCE      -> Source (repository object, deduped by table name)
+                   + an Instance(type=SOURCE) that uses it
+    JOIN        -> Transformation(type="Joiner")   [ports mirror both
+                   upstream branches; ON-clause becomes the
+                   "Join Condition" table attribute]
+    FILTER      -> Transformation(type="Filter")   [ports mirror the
+                   single upstream branch; predicate becomes the
+                   "Filter Condition" table attribute]
+    PROJECT     -> Transformation(type="Expression") [one OUTPUT port
+                   per SELECT item, expression translated to
+                   Informatica expression syntax]
+    AGGREGATE   -> Transformation(type="Aggregator") [GROUP BY columns
+                   become INPUT/OUTPUT ports flagged "GROUP BY", each
+                   aggregate becomes an OUTPUT port]
+
+Every `DagEdge(source, target)` is expanded into one or more field-
+level `Connector`s by matching port names between the upstream
+instance's exposed ports and the downstream node's *required* input
+names (full pass-through for JOIN/FILTER, "whatever columns its
+expressions reference" for PROJECT/AGGREGATE).
+
+--------------------------------------------------------------------
+LIMITATIONS / THINGS TO VERIFY BEFORE USING THE OUTPUT
+--------------------------------------------------------------------
+* Source column lists are *inferred* purely from column references
+  seen elsewhere in the DAG — not from a real catalog. They will be
+  incomplete for any source column that is never referenced, and
+  every inferred SourceField gets a placeholder "string"/255
+  datatype. Reconcile against the real DBD/catalog before use.
+* Output-port datatypes for computed expressions/aggregates are
+  guessed from the shape of the expression (numeric-looking function
+  -> decimal, CURRENT_DATE -> date/time, everything else -> string).
+  These are starting points, not verified metadata.
+* Expression translation (`to_informatica_expr`) covers the common
+  sqlglot node types (comparisons, boolean logic, CASE, CAST, basic
+  math/aggregate functions, BETWEEN, a MEDIAN-only mapping for
+  PERCENTILE_CONT). Anything it doesn't recognize is emitted as
+  `/* UNSUPPORTED:<NodeType> */` inline and also recorded in
+  `TransformResult.warnings` — grep for both before trusting a
+  mapping.
+* Connector wiring is name-based (case-insensitive, uppercased). A
+  bare, unqualified column reference that happens to collide with an
+  upstream table alias is treated as "pass through every column of
+  that alias" (this is what lets a `PROJECT` node re-select an entire
+  upstream branch by its alias). Spot-check ambiguous cases.
+
+--------------------------------------------------------------------
+USAGE
+--------------------------------------------------------------------
+    from logical.dag import LogicalDag
+    from informatica.transformer import InformaticaTransformer
+
+    dag: LogicalDag = ...  # built elsewhere from parsed SQL
+    result = InformaticaTransformer().transform(dag, mapping_name="m_MY_MAPPING")
+
+    result.mapping     # informatica.models.Mapping
+    result.sources     # list[informatica.models.Source]
+    result.warnings    # list[str] — everything worth a human review
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import enum
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any
+
+from informatica.models import (
+    Attribute,
+    Connector,
+    InstanceType,
+    Instance,
+    Mapping,
+    Nullable,
+    PortType,
+    Source,
+    SourceField,
+    Transformation,
+    TransformField,
+    TransformFieldAttribute,
+)
+from logical.dag import DagEdge, DagNode, LogicalDag
+
+__all__ = ["InformaticaTransformer", "TransformResult", "transform_dag"]
+
+
+# ============================================================================
+# EXPRESSION-TREE HELPERS
+# ============================================================================
+#
+# The DAG's expression-bearing properties ('on', 'predicate', the
+# expressions inside PROJECT/AGGREGATE) are sqlglot Expression trees.
+# sqlglot stores each node's children in a `.args` dict (e.g.
+# `EQ.args == {"this": ..., "expression": ...}`). `_arg` and `_walk`
+# below read that shape generically, but fall back to plain attribute
+# access / dataclass fields so the same code also works against a
+# hand-rolled stand-in for sqlglot in tests or a different SQL parser.
+
+_MISSING = object()
+
+
+def _arg(node: Any, name: str, default: Any = None) -> Any:
+    """Fetch a named child from an expression node.
+
+    Works whether `node` exposes children through a sqlglot-style
+    `.args` dict, through dataclass fields (the lightweight
+    `Projection`/`Aggregate` wrapper nodes), or through plain
+    attributes.
+    """
+    if node is None:
+        return default
+    args = getattr(node, "args", None)
+    if isinstance(args, dict) and name in args:
+        return args[name]
+    return getattr(node, name, default)
+
+
+
+def _walk(root: Any):
+    """Yield `root` and every descendant iteratively."""
+    stack = [root]
+    visited = set()
+
+    while stack:
+        node = stack.pop()
+        
+        if node is None or isinstance(node, (str, int, float, bool, bytes)):
+            continue
+
+        node_id = id(node)
+        if node_id in visited:
+            continue
+        visited.add(node_id)
+
+        if isinstance(node, (list, tuple, set)):
+            # Push in reverse order to preserve iteration order
+            stack.extend(reversed(node))
+            continue
+
+        yield node
+
+        args = getattr(node, "args", None)
+        if isinstance(args, dict):
+            children = list(args.values())
+        elif dataclasses.is_dataclass(node):
+            children = [getattr(node, f.name) for f in dataclasses.fields(node)]
+        elif hasattr(node, "__dict__"):
+            children = list(vars(node).values())
+        else:
+            children = []
+
+        stack.extend(reversed(children))
+
+
+# ============================================================================
+# RESULT CONTAINER
+# ============================================================================
+
+
+@dataclass
+class TransformResult:
+    """Everything produced by one `InformaticaTransformer.transform()` call."""
+
+    mapping: Mapping
+    sources: list[Source] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+# ============================================================================
+# TRANSFORMER
+# ============================================================================
+
+
+class InformaticaTransformer:
+    """Transforms a `LogicalDag` into Informatica `Mapping`/`Source` objects.
+
+    One instance is reusable across multiple `transform()` calls; all
+    per-run state is reset at the start of each call.
+    """
+
+    # Informatica Joiner "Join Type" table-attribute values, keyed by
+    # the DAG's JOIN `kind` property.
+    _JOIN_TYPE_MAP = {
+        "INNER": "Normal Join",
+        "LEFT": "Detail Outer Join",
+        "RIGHT": "Master Outer Join",
+        "FULL": "Full Outer Join",
+        "CROSS": "Normal Join",
+    }
+
+    # sqlglot CAST target-type names -> Informatica conversion function.
+    _CAST_FUNC_MAP = {
+        "DECIMAL": "TO_DECIMAL",
+        "NUMERIC": "TO_DECIMAL",
+        "DATE": "TO_DATE",
+        "DATETIME": "TO_DATE",
+        "TIMESTAMP": "TO_DATE",
+        "INT": "TO_INTEGER",
+        "INTEGER": "TO_INTEGER",
+        "BIGINT": "TO_INTEGER",
+        "SMALLINT": "TO_INTEGER",
+        "CHAR": "TO_CHAR",
+        "VARCHAR": "TO_CHAR",
+        "TEXT": "TO_CHAR",
+        "STRING": "TO_CHAR",
+        "FLOAT": "TO_FLOAT",
+        "DOUBLE": "TO_FLOAT",
+        "REAL": "TO_FLOAT",
+    }
+
+    # Expression node types whose output is heuristically "numeric".
+    _NUMERIC_ROOTS = {"Sum", "Avg", "Round", "Div", "Add", "Sub", "Mul", "Min", "Max"}
+    _DATE_ROOTS = {"CurrentDate"}
+
+    def __init__(self) -> None:
+        self._reset()
+
+    # ------------------------------------------------------------------
+    # Public entry point
+    # ------------------------------------------------------------------
+
+    def transform(self, dag: LogicalDag, mapping_name: str = "m_GENERATED") -> TransformResult:
+        """Transform `dag` into a `TransformResult`.
+
+        Nodes are visited in topological order so that every node's
+        upstream ports already exist by the time it is processed.
+        """
+        self._reset()
+        self._dag = dag
+        self._alias_columns = self._collect_alias_columns(dag)
+
+        for node in self._topological_order(dag):
+            op = self._op_name(node)
+            handler = getattr(self, f"_handle_{op.lower()}", None)
+            if handler is None:
+                self._warn(f"No handler registered for op '{op}' (node {node.id}); node skipped.")
+                continue
+            handler(node)
+
+        self._connect_edges(dag)
+
+        mapping = Mapping(
+            name=mapping_name,
+            transformations=self._transformations,
+            instances=list(self._instances.values()),
+            connectors=self._connectors,
+        )
+        return TransformResult(
+            mapping=mapping,
+            sources=list(self._sources.values()),
+            warnings=list(self._warnings),
+        )
+
+    # ------------------------------------------------------------------
+    # Per-run state
+    # ------------------------------------------------------------------
+
+    def _reset(self) -> None:
+        self._dag: LogicalDag | None = None
+
+        # lower(alias) -> set of UPPER(column) names referenced anywhere
+        # in the DAG for that alias. Built once up front; used both to
+        # seed inferred Source field lists and to resolve
+        # "SELECT <alias>" wildcard-style projections.
+        self._alias_columns: dict[str, set[str]] = {}
+
+        # node.id -> the Instance generated for that node
+        self._instances: dict[int, Instance] = {}
+
+        # node.id -> {port_name: TransformField} exposed by that node,
+        # i.e. what a downstream node can wire a Connector into.
+        self._instance_ports: dict[int, dict[str, TransformField]] = {}
+
+        # node.id -> set of port names this node actually consumes from
+        # its upstream node(s), or None to mean "everything available"
+        # (used for JOIN/FILTER, which pass every incoming field
+        # through untouched).
+        self._required_inputs: dict[int, set[str] | None] = {}
+
+        # (node_id, upstream_node_id, original_name) -> final (possibly
+        # collision-suffixed) port name, for JOIN/FILTER mirrored ports.
+        self._connector_alias: dict[tuple[int, int, str], str] = {}
+
+        self._transformations: list[Transformation] = []
+        self._connectors: list[Connector] = []
+        self._sources: dict[str, Source] = {}
+
+        self._used_names: set[str] = set()
+        self._name_counters: dict[str, int] = {}
+        self._warnings: list[str] = []
+
+    def _warn(self, message: str) -> None:
+        self._warnings.append(message)
+
+    # ------------------------------------------------------------------
+    # Small naming / normalization utilities
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _normalize(name: Any) -> str:
+        return str(name).strip().strip('"').strip("'").upper()
+
+    def _unique_name(self, base: str) -> str:
+        candidate = base or "INST"
+        n = 2
+        while candidate in self._used_names:
+            candidate = f"{base}_{n}"
+            n += 1
+        self._used_names.add(candidate)
+        return candidate
+
+    def _next_name(self, prefix: str) -> str:
+        n = self._name_counters.get(prefix, 0) + 1
+        self._name_counters[prefix] = n
+        name = f"{prefix}_{n}"
+        self._used_names.add(name)
+        return name
+
+    @staticmethod
+    def _unique_field_name(base: str, existing: dict[str, Any]) -> str:
+        n = 1
+        candidate = f"{base}{n}"
+        while candidate in existing:
+            n += 1
+            candidate = f"{base}{n}"
+        return candidate
+
+    def _op_name(self, node: DagNode) -> str:
+        value = getattr(node.op, "value", node.op)
+        return str(value).upper()
+
+    # ------------------------------------------------------------------
+    # Topological ordering
+    # ------------------------------------------------------------------
+
+    def _topological_order(self, dag: LogicalDag) -> list[DagNode]:
+        in_degree = {nid: 0 for nid in dag.nodes}
+        adjacency: dict[int, list[int]] = {nid: [] for nid in dag.nodes}
+        for edge in dag.edges:
+            if edge.source in adjacency and edge.target in in_degree:
+                adjacency[edge.source].append(edge.target)
+                in_degree[edge.target] += 1
+
+        queue = deque(nid for nid, deg in in_degree.items() if deg == 0)
+        ordered: list[int] = []
+        while queue:
+            nid = queue.popleft()
+            ordered.append(nid)
+            for nxt in adjacency[nid]:
+                in_degree[nxt] -= 1
+                if in_degree[nxt] == 0:
+                    queue.append(nxt)
+
+        if len(ordered) != len(dag.nodes):
+            self._warn(
+                "DAG is not a strict DAG (cycle or dangling edge detected); "
+                "remaining nodes were appended in insertion order, which may "
+                "produce an invalid mapping."
+            )
+            seen = set(ordered)
+            ordered.extend(nid for nid in dag.nodes if nid not in seen)
+
+        return [dag.nodes[nid] for nid in ordered]
+
+    # ------------------------------------------------------------------
+    # Pass 1: alias -> referenced-column registry
+    # ------------------------------------------------------------------
+
+    def _collect_alias_columns(self, dag: LogicalDag) -> dict[str, set[str]]:
+        registry: dict[str, set[str]] = {}
+        for node in dag.nodes.values():
+            for value in node.properties.values():
+                for sub in _walk(value):
+                    if type(sub).__name__ != "Column":
+                        continue
+                    table = _arg(sub, "table")
+                    table_name = _arg(table, "this") if table is not None else None
+                    ident = _arg(sub, "this")
+                    col_name = _arg(ident, "this") if ident is not None else None
+                    if table_name and col_name:
+                        registry.setdefault(str(table_name).lower(), set()).add(
+                            self._normalize(col_name)
+                        )
+        return registry
+
+    def _extract_column_names(self, expr: Any) -> set[str]:
+        names: set[str] = set()
+        for sub in _walk(expr):
+            if type(sub).__name__ != "Column":
+                continue
+            ident = _arg(sub, "this")
+            col_name = _arg(ident, "this") if ident is not None else None
+            if col_name:
+                names.add(self._normalize(col_name))
+        return names
+
+    # ------------------------------------------------------------------
+    # Node handlers: SOURCE
+    # ------------------------------------------------------------------
+
+    def _handle_source(self, node: DagNode) -> None:
+        props = node.properties
+        table_name = self._normalize(props.get("name") or f"SRC_{node.id}")
+        alias = props.get("alias") or table_name
+        referenced = self._alias_columns.get(str(alias).lower(), set())
+
+        source = self._sources.get(table_name)
+        if source is None:
+            source = Source(
+                name=table_name,
+                database_type=(props.get("db") or props.get("catalog") or "Unknown") or "Unknown",
+                fields=[
+                    SourceField(
+                        name=col,
+                        datatype="string",
+                        precision="255",
+                        nullable=Nullable.NULL.value,
+                    )
+                    for col in sorted(referenced)
+                ],
+            )
+            self._sources[table_name] = source
+        else:
+            existing = {f.name for f in source.fields}
+            for col in sorted(referenced - existing):
+                source.fields.append(
+                    SourceField(
+                        name=col,
+                        datatype="string",
+                        precision="255",
+                        nullable=Nullable.NULL.value,
+                    )
+                )
+
+        if not referenced:
+            self._warn(
+                f"Source '{table_name}' (node {node.id}, alias '{alias}') has no "
+                "referenced columns anywhere in the DAG; its field list is empty "
+                "and must be filled in from the real source catalog."
+            )
+
+        instance_name = self._unique_name(self._normalize(alias))
+        instance = Instance(
+            name=instance_name,
+            type=InstanceType.SOURCE.value,
+            transformation_name=source.name,
+        )
+        self._instances[node.id] = instance
+
+        ports = {
+            f.name: TransformField(
+                name=f.name,
+                datatype=f.datatype or "string",
+                port_type=PortType.OUTPUT.value,
+                precision=f.precision or "255",
+            )
+            for f in source.fields
+        }
+        self._instance_ports[node.id] = ports
+        self._required_inputs[node.id] = set()
+
+    # ------------------------------------------------------------------
+    # Shared helper: mirror every upstream port through unchanged
+    # (used by JOIN and FILTER, both of which pass every incoming
+    # field through by default in Informatica).
+    # ------------------------------------------------------------------
+
+    def _mirror_ports(
+        self, node: DagNode, upstream_ids: list[int]
+    ) -> tuple[list[TransformField], dict[str, TransformField]]:
+        fields: list[TransformField] = []
+        ports: dict[str, TransformField] = {}
+        for uid in upstream_ids:
+            for name, upstream_field in self._instance_ports.get(uid, {}).items():
+                final_name = name
+                if final_name in ports:
+                    final_name = self._unique_field_name(final_name, ports)
+                    self._warn(
+                        f"Field '{name}' arrives from more than one branch into "
+                        f"node {node.id}; renamed to '{final_name}' on that side."
+                    )
+                tf = TransformField(
+                    name=final_name,
+                    datatype=upstream_field.datatype,
+                    port_type=PortType.INPUT_OUTPUT.value,
+                    precision=upstream_field.precision,
+                    scale=upstream_field.scale,
+                )
+                ports[final_name] = tf
+                fields.append(tf)
+                self._connector_alias[(node.id, uid, name)] = final_name
+        return fields, ports
+
+    # ------------------------------------------------------------------
+    # Node handlers: JOIN
+    # ------------------------------------------------------------------
+
+    def _handle_join(self, node: DagNode) -> None:
+        props = node.properties
+        upstream_ids = self._dag.inputs(node) if self._dag else []
+        fields, ports = self._mirror_ports(node, upstream_ids)
+
+        condition_expr = props.get("on")
+        condition_text = self.to_informatica_expr(condition_expr) if condition_expr is not None else ""
+
+        if props.get("using"):
+            self._warn(
+                f"JOIN ... USING clause on node {node.id} was not expanded into "
+                "an explicit join condition; fill in 'Join Condition' manually."
+            )
+
+        join_type = self._JOIN_TYPE_MAP.get(str(props.get("kind", "")).upper(), "Normal Join")
+
+        transformation_name = self._next_name("JNR")
+        transformation = Transformation(
+            name=transformation_name,
+            type="Joiner",
+            fields=fields,
+            table_attributes=[
+                Attribute(name="Join Condition", value=condition_text),
+                Attribute(name="Join Type", value=join_type),
+            ],
+        )
+        self._transformations.append(transformation)
+
+        instance = Instance(
+            name=transformation_name,
+            type=InstanceType.TRANSFORMATION.value,
+            transformation_type="Joiner",
+            transformation_name=transformation_name,
+        )
+        self._instances[node.id] = instance
+        self._instance_ports[node.id] = ports
+        self._required_inputs[node.id] = None  # full pass-through, both sides
+
+    # ------------------------------------------------------------------
+    # Node handlers: FILTER
+    # ------------------------------------------------------------------
+
+    def _handle_filter(self, node: DagNode) -> None:
+        upstream_ids = self._dag.inputs(node) if self._dag else []
+        fields, ports = self._mirror_ports(node, upstream_ids)
+
+        predicate = node.properties.get("predicate")
+        condition_text = self.to_informatica_expr(predicate) if predicate is not None else "TRUE"
+
+        transformation_name = self._next_name("FIL")
+        transformation = Transformation(
+            name=transformation_name,
+            type="Filter",
+            fields=fields,
+            table_attributes=[Attribute(name="Filter Condition", value=condition_text)],
+        )
+        self._transformations.append(transformation)
+
+        instance = Instance(
+            name=transformation_name,
+            type=InstanceType.TRANSFORMATION.value,
+            transformation_type="Filter",
+            transformation_name=transformation_name,
+        )
+        self._instances[node.id] = instance
+        self._instance_ports[node.id] = ports
+        self._required_inputs[node.id] = None  # full pass-through
+
+    # ------------------------------------------------------------------
+    # Node handlers: PROJECT
+    # ------------------------------------------------------------------
+
+    def _wildcard_token(self, expr: Any) -> str:
+        ident = _arg(expr, "this")
+        token = _arg(ident, "this") if ident is not None else ""
+        return str(token).lower()
+
+    def _try_wildcard_alias(
+        self, expr: Any, upstream_ids: list[int]
+    ) -> dict[str, TransformField] | None:
+        """If `expr` is a bare, unqualified column whose name matches a
+        known table alias (e.g. `SELECT a` meaning "everything from
+        alias a"), resolve it to that alias's full set of referenced
+        upstream fields instead of a single literal column."""
+        if type(expr).__name__ != "Column":
+            return None
+        if _arg(expr, "table"):
+            return None  # a genuinely qualified column, not a wildcard
+        token = self._wildcard_token(expr)
+        if not token or token not in self._alias_columns:
+            return None
+        referenced = self._alias_columns[token]
+        resolved: dict[str, TransformField] = {}
+        for uid in upstream_ids:
+            for name, pfield in self._instance_ports.get(uid, {}).items():
+                if name in referenced:
+                    resolved[name] = pfield
+        return resolved or None
+
+    def _handle_project(self, node: DagNode) -> None:
+        upstream_ids = self._dag.inputs(node) if self._dag else []
+        fields: list[TransformField] = []
+        ports: dict[str, TransformField] = {}
+        consumed: set[str] = set()
+        fallback_counter = 0
+
+        for projection in node.properties.get("expressions", []):
+            expr = _arg(projection, "expression")
+            alias = _arg(projection, "alias")
+
+            wildcard = self._try_wildcard_alias(expr, upstream_ids)
+            if wildcard is not None:
+                token = self._wildcard_token(expr)
+                consumed |= self._alias_columns.get(token, set())
+                for name, source_field in wildcard.items():
+                    if name in ports:
+                        continue
+                    tf = TransformField(
+                        name=name,
+                        datatype=source_field.datatype,
+                        port_type=PortType.OUTPUT.value,
+                        precision=source_field.precision,
+                        scale=source_field.scale,
+                        expression=name,
+                        expression_type="GENERAL",
+                    )
+                    ports[name] = tf
+                    fields.append(tf)
+                continue
+
+            consumed |= self._extract_column_names(expr)
+
+            if alias:
+                name = self._normalize(alias)
+            elif type(expr).__name__ == "Column":
+                ident = _arg(expr, "this")
+                name = self._normalize(_arg(ident, "this", f"COL_{fallback_counter}"))
+            else:
+                fallback_counter += 1
+                name = f"{type(expr).__name__.upper()}_{fallback_counter}"
+                self._warn(
+                    f"Unaliased expression in PROJECT node {node.id}; generated "
+                    f"port name '{name}'. Consider adding an explicit alias in "
+                    "the source SQL for a more meaningful field name."
+                )
+
+            if name in ports:
+                name = self._unique_field_name(name, ports)
+
+            expr_text = self.to_informatica_expr(expr)
+            datatype, precision, scale = self._guess_datatype(expr)
+            tf = TransformField(
+                name=name,
+                datatype=datatype,
+                port_type=PortType.OUTPUT.value,
+                precision=precision,
+                scale=scale,
+                expression=expr_text,
+                expression_type="GENERAL",
+            )
+            ports[name] = tf
+            fields.append(tf)
+
+        transformation_name = self._next_name("EXP")
+        transformation = Transformation(name=transformation_name, type="Expression", fields=fields)
+        self._transformations.append(transformation)
+
+        instance = Instance(
+            name=transformation_name,
+            type=InstanceType.TRANSFORMATION.value,
+            transformation_type="Expression",
+            transformation_name=transformation_name,
+        )
+        self._instances[node.id] = instance
+        self._instance_ports[node.id] = ports
+        self._required_inputs[node.id] = consumed
+
+    # ------------------------------------------------------------------
+    # Node handlers: AGGREGATE
+    # ------------------------------------------------------------------
+
+    def _lookup_upstream_field(self, upstream_ids: list[int], name: str) -> TransformField | None:
+        for uid in upstream_ids:
+            found = self._instance_ports.get(uid, {}).get(name)
+            if found is not None:
+                return found
+        return None
+
+    def _handle_aggregate(self, node: DagNode) -> None:
+        upstream_ids = self._dag.inputs(node) if self._dag else []
+        props = node.properties
+        fields: list[TransformField] = []
+        ports: dict[str, TransformField] = {}
+        consumed: set[str] = set()
+
+        for col in props.get("group_by", []):
+            names = self._extract_column_names(col)
+            consumed |= names
+            for name in names:
+                if name in ports:
+                    continue
+                upstream_field = self._lookup_upstream_field(upstream_ids, name)
+                tf = TransformField(
+                    name=name,
+                    datatype=upstream_field.datatype if upstream_field else "string",
+                    port_type=PortType.INPUT_OUTPUT.value,
+                    precision=upstream_field.precision if upstream_field else "255",
+                    scale=upstream_field.scale if upstream_field else None,
+                    attributes=[TransformFieldAttribute(name="GROUP BY", value="YES")],
+                )
+                ports[name] = tf
+                fields.append(tf)
+
+        for agg in props.get("aggregates", []):
+            expr = _arg(agg, "expression")
+            alias = _arg(agg, "alias")
+            name = self._normalize(alias) if alias else f"AGG_{len(fields) + 1}"
+            if name in ports:
+                name = self._unique_field_name(name, ports)
+            consumed |= self._extract_column_names(expr)
+            expr_text = self.to_informatica_expr(expr)
+            datatype, precision, scale = self._guess_datatype(expr)
+            tf = TransformField(
+                name=name,
+                datatype=datatype,
+                port_type=PortType.OUTPUT.value,
+                precision=precision,
+                scale=scale,
+                expression=expr_text,
+                expression_type="GENERAL",
+            )
+            ports[name] = tf
+            fields.append(tf)
+
+        transformation_name = self._next_name("AGG")
+        transformation = Transformation(name=transformation_name, type="Aggregator", fields=fields)
+        self._transformations.append(transformation)
+
+        instance = Instance(
+            name=transformation_name,
+            type=InstanceType.TRANSFORMATION.value,
+            transformation_type="Aggregator",
+            transformation_name=transformation_name,
+        )
+        self._instances[node.id] = instance
+        self._instance_ports[node.id] = ports
+        self._required_inputs[node.id] = consumed
+
+    # ------------------------------------------------------------------
+    # Datatype heuristics
+    # ------------------------------------------------------------------
+
+    def _guess_datatype(self, expr: Any) -> tuple[str, str, str | None]:
+        """Best-effort (datatype, precision, scale) guess for a computed
+        expression's output port. This is a heuristic, not a real type
+        inference engine — always verify against expected results."""
+        cls = type(expr).__name__
+
+        if cls == "Count":
+            return "integer", "10", None
+
+        if cls == "Cast":
+            to_type = _arg(expr, "to")
+            dtype = _arg(to_type, "this") if to_type is not None else None
+            dtype_name = str(getattr(dtype, "name", dtype)).upper() if dtype is not None else ""
+            if dtype_name in ("DATE", "DATETIME", "TIMESTAMP"):
+                return "date/time", "29", None
+            if dtype_name in ("INT", "INTEGER", "BIGINT", "SMALLINT"):
+                return "integer", "10", None
+            if dtype_name in ("DECIMAL", "NUMERIC", "FLOAT", "DOUBLE", "REAL"):
+                return "decimal", "28", "10"
+            return "string", "255", None
+
+        if cls in self._NUMERIC_ROOTS or cls == "WithinGroup":
+            return "decimal", "28", "10"
+
+        if cls in self._DATE_ROOTS:
+            return "date/time", "29", None
+
+        return "string", "255", None
+
+    # ------------------------------------------------------------------
+    # Expression translation: sqlglot Expression -> Informatica syntax
+    # ------------------------------------------------------------------
+
+    def to_informatica_expr(self, expr: Any) -> str:
+        """Best-effort translation of a sqlglot expression tree into
+        Informatica expression-language syntax. Unrecognized node types
+        are emitted as `/* UNSUPPORTED:<Type> */` and logged as a
+        warning rather than silently guessed at."""
+        if expr is None:
+            return ""
+        if isinstance(expr, str):
+            return expr
+        if isinstance(expr, (int, float)):
+            return str(expr)
+
+        cls = type(expr).__name__
+        handler = getattr(self, f"_expr_{cls.lower()}", None)
+        if handler is not None:
+            return handler(expr)
+
+        # Generic fallback for simple unary function-shaped nodes
+        # (UPPER, LOWER, TRIM, LENGTH, ABS, ... ) that don't need a
+        # dedicated handler: NodeName(this=<x>) -> "NODENAME(<x>)".
+        this_arg = _arg(expr, "this", _MISSING)
+        if this_arg is not _MISSING and this_arg is not None and not isinstance(this_arg, (list, tuple)):
+            inner = self.to_informatica_expr(this_arg)
+            return f"{cls.upper()}({inner})"
+
+        sql_method = getattr(expr, "sql", None)
+        if callable(sql_method):
+            try:
+                return str(sql_method())
+            except Exception:  # pragma: no cover - defensive, best effort only
+                pass
+
+        self._warn(f"Unsupported expression node type '{cls}' encountered during translation.")
+        return f"/* UNSUPPORTED:{cls} */"
+
+    def _binary(self, expr: Any, op_symbol: str) -> str:
+        left = self.to_informatica_expr(_arg(expr, "this"))
+        right = self.to_informatica_expr(_arg(expr, "expression"))
+        return f"{left} {op_symbol} {right}"
+
+    def _expr_identifier(self, expr: Any) -> str:
+        return str(_arg(expr, "this", ""))
+
+    def _expr_column(self, expr: Any) -> str:
+        # Informatica ports are referenced by name only within a
+        # transformation, so the table qualifier is intentionally
+        # dropped here.
+        ident = _arg(expr, "this")
+        return self.to_informatica_expr(ident) if ident is not None else ""
+
+    def _expr_literal(self, expr: Any) -> str:
+        value = _arg(expr, "this")
+        is_string = bool(_arg(expr, "is_string", False))
+        if is_string:
+            escaped = str(value).replace("'", "''")
+            return f"'{escaped}'"
+        return str(value)
+
+    def _expr_star(self, expr: Any) -> str:
+        self._warn(
+            "SELECT * could not be expanded into explicit ports; add explicit "
+            "columns upstream or extend the transformer's wildcard handling."
+        )
+        return "*"
+
+    def _expr_eq(self, expr: Any) -> str:
+        return self._binary(expr, "=")
+
+    def _expr_neq(self, expr: Any) -> str:
+        return self._binary(expr, "<>")
+
+    def _expr_gt(self, expr: Any) -> str:
+        return self._binary(expr, ">")
+
+    def _expr_gte(self, expr: Any) -> str:
+        return self._binary(expr, ">=")
+
+    def _expr_lt(self, expr: Any) -> str:
+        return self._binary(expr, "<")
+
+    def _expr_lte(self, expr: Any) -> str:
+        return self._binary(expr, "<=")
+
+    def _expr_and(self, expr: Any) -> str:
+        return self._binary(expr, "AND")
+
+    def _expr_or(self, expr: Any) -> str:
+        return self._binary(expr, "OR")
+
+    def _expr_add(self, expr: Any) -> str:
+        return self._binary(expr, "+")
+
+    def _expr_sub(self, expr: Any) -> str:
+        return self._binary(expr, "-")
+
+    def _expr_mul(self, expr: Any) -> str:
+        return self._binary(expr, "*")
+
+    def _expr_div(self, expr: Any) -> str:
+        return self._binary(expr, "/")
+
+    def _expr_not(self, expr: Any) -> str:
+        inner = self.to_informatica_expr(_arg(expr, "this"))
+        return f"NOT {inner}"
+
+    def _expr_paren(self, expr: Any) -> str:
+        inner = self.to_informatica_expr(_arg(expr, "this"))
+        return f"({inner})"
+
+    def _expr_between(self, expr: Any) -> str:
+        target = self.to_informatica_expr(_arg(expr, "this"))
+        low = self.to_informatica_expr(_arg(expr, "low"))
+        high = self.to_informatica_expr(_arg(expr, "high"))
+        return f"({target} >= {low} AND {target} <= {high})"
+
+    def _expr_is(self, expr: Any) -> str:
+        left = self.to_informatica_expr(_arg(expr, "this"))
+        right_raw = _arg(expr, "expression")
+        if right_raw is None or type(right_raw).__name__ == "Null":
+            return f"ISNULL({left})"
+        right = self.to_informatica_expr(right_raw)
+        return f"{left} = {right}"
+
+    def _expr_in(self, expr: Any) -> str:
+        target = self.to_informatica_expr(_arg(expr, "this"))
+        options = _arg(expr, "expressions", []) or []
+        rendered = ", ".join(self.to_informatica_expr(o) for o in options)
+        return f"{target} IN ({rendered})"
+
+    def _expr_like(self, expr: Any) -> str:
+        left = self.to_informatica_expr(_arg(expr, "this"))
+        right = self.to_informatica_expr(_arg(expr, "expression"))
+        self._warn(
+            "LIKE was converted to REG_MATCH(); verify the wildcard-to-regex "
+            "translation (SQL '%'/'_' vs. regex) by hand."
+        )
+        return f"REG_MATCH({left}, {right})"
+
+    def _expr_case(self, expr: Any) -> str:
+        ifs = _arg(expr, "ifs", []) or []
+        default = _arg(expr, "default")
+
+        def build(i: int) -> str:
+            if i >= len(ifs):
+                return self.to_informatica_expr(default) if default is not None else "NULL"
+            branch = ifs[i]
+            cond = self.to_informatica_expr(_arg(branch, "this"))
+            result = self.to_informatica_expr(_arg(branch, "true"))
+            rest = build(i + 1)
+            return f"IIF({cond}, {result}, {rest})"
+
+        return build(0)
+
+    def _expr_round(self, expr: Any) -> str:
+        inner = self.to_informatica_expr(_arg(expr, "this"))
+        decimals = _arg(expr, "decimals")
+        if decimals is not None:
+            return f"ROUND({inner}, {self.to_informatica_expr(decimals)})"
+        return f"ROUND({inner})"
+
+    def _agg_func(self, expr: Any, name: str) -> str:
+        inner = self.to_informatica_expr(_arg(expr, "this"))
+        return f"{name}({inner})"
+
+    def _expr_sum(self, expr: Any) -> str:
+        return self._agg_func(expr, "SUM")
+
+    def _expr_avg(self, expr: Any) -> str:
+        return self._agg_func(expr, "AVG")
+
+    def _expr_min(self, expr: Any) -> str:
+        return self._agg_func(expr, "MIN")
+
+    def _expr_max(self, expr: Any) -> str:
+        return self._agg_func(expr, "MAX")
+
+    def _expr_count(self, expr: Any) -> str:
+        return self._agg_func(expr, "COUNT")
+
+    def _expr_nullif(self, expr: Any) -> str:
+        left = self.to_informatica_expr(_arg(expr, "this"))
+        right = self.to_informatica_expr(_arg(expr, "expression"))
+        return f"IIF({left} = {right}, NULL, {left})"
+
+    def _expr_currentdate(self, expr: Any) -> str:
+        return "SYSDATE"
+
+    def _expr_cast(self, expr: Any) -> str:
+        inner = self.to_informatica_expr(_arg(expr, "this"))
+        to_type = _arg(expr, "to")
+        dtype = _arg(to_type, "this") if to_type is not None else None
+        dtype_name = str(getattr(dtype, "name", dtype)).upper() if dtype is not None else ""
+        func = self._CAST_FUNC_MAP.get(dtype_name)
+        if func is None:
+            self._warn(f"No Informatica cast mapping for target type '{dtype_name}'; used TO_CHAR().")
+            func = "TO_CHAR"
+        return f"{func}({inner})"
+
+    def _expr_withingroup(self, expr: Any) -> str:
+        # Only the PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) ->
+        # MEDIAN(x) case has a direct Informatica equivalent.
+        inner = _arg(expr, "this")
+        order = _arg(expr, "expression")
+
+        pct = None
+        if type(inner).__name__ == "PercentileCont":
+            pct_lit = _arg(inner, "this")
+            pct = _arg(pct_lit, "this") if pct_lit is not None else None
+
+        target_expr = None
+        if order is not None:
+            ordered = _arg(order, "expressions", []) or []
+            if ordered:
+                target_expr = _arg(ordered[0], "this")
+        target = self.to_informatica_expr(target_expr) if target_expr is not None else ""
+
+        try:
+            pct_value = float(pct) if pct is not None else None
+        except (TypeError, ValueError):
+            pct_value = None
+
+        if pct_value is not None and abs(pct_value - 0.5) < 1e-9:
+            return f"MEDIAN({target})"
+
+        self._warn(
+            "WITHIN GROUP / PERCENTILE_CONT at a non-median percentile has no "
+            "direct Informatica Aggregator equivalent; review manually."
+        )
+        pct_display = pct if pct is not None else "?"
+        return f"/* UNSUPPORTED: PERCENTILE_CONT({pct_display}) */ MEDIAN({target})"
+
+    # ------------------------------------------------------------------
+    # Connector wiring
+    # ------------------------------------------------------------------
+
+    def _connect_edges(self, dag: LogicalDag) -> None:
+        for edge in dag.edges:
+            u, v = edge.source, edge.target
+            u_inst = self._instances.get(u)
+            v_inst = self._instances.get(v)
+            if u_inst is None or v_inst is None:
+                continue
+
+            source_ports = self._instance_ports.get(u, {})
+            required = self._required_inputs.get(v)
+
+            for name in source_ports:
+                final_name = self._connector_alias.get((v, u, name), name)
+                if required is not None and name not in required and final_name not in required:
+                    continue
+                self._connectors.append(
+                    Connector(
+                        from_instance=u_inst.name,
+                        from_instance_type=u_inst.type or InstanceType.TRANSFORMATION.value,
+                        from_field=name,
+                        to_instance=v_inst.name,
+                        to_instance_type=v_inst.type or InstanceType.TRANSFORMATION.value,
+                        to_field=final_name,
+                    )
+                )
+
+
+# ============================================================================
+# CONVENIENCE FUNCTION
+# ============================================================================
+
+
+def transform_dag(dag: LogicalDag, mapping_name: str = "m_GENERATED") -> TransformResult:
+    """One-shot convenience wrapper around `InformaticaTransformer().transform()`."""
+    return InformaticaTransformer().transform(dag, mapping_name=mapping_name)

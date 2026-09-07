@@ -530,8 +530,7 @@ class LogicalPlanCompiler:
         with_clause = select.args.get("with_")
         if with_clause:
             for cte in with_clause.expressions:
-                cte_scope[cte.alias.lower()] = \
-                    self._compile_query(cte.this, cte_scope)
+                cte_scope[cte.alias.lower()] = self._compile_query(cte.this, cte_scope)
         
 
         # --------------------------------------------------------------
