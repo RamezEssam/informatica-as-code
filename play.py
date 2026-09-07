@@ -5,6 +5,7 @@ from typing import Any
 
 from logical.compiler import LogicalPlanCompiler
 from informatica.transformer import transform_dag
+from informatica.xmlwriter import MappingXmlWriter
 
 
 
@@ -28,4 +29,7 @@ dag = compiler.compile(ast)
 
 transformed = transform_dag(dag)
 
-pprint.pp(transformed)
+
+writer = MappingXmlWriter(repository_name="REP_PROD", sources_folder_name="Shared_metadata", mapping_folder_name="PROM_PRE_BFD_EOD", dbd_name="DB_DLH")
+writer.write_to_file(transformed, "m_CUSTOMER_SUMMARY.xml")
+

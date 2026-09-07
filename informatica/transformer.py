@@ -310,6 +310,34 @@ class InformaticaTransformer:
     # ------------------------------------------------------------------
     # Small naming / normalization utilities
     # ------------------------------------------------------------------
+    @staticmethod
+    def sanitize_xml_attribute(val: str) -> str:
+        """Sanitizes special characters, quote delimiters, whitespace control characters,
+        and non-printable ASCII into explicit XML entities suitable for attributes.
+        """
+        if not val:
+            return ""
+
+        # Character translation table for XML attribute escaping
+        # Handles 5 core XML entities + control/whitespace characters
+        translation_table = {
+            ord("&"): "&amp;",
+            ord("<"): "&lt;",
+            ord(">"): "&gt;",
+            ord('"'): "&quot;",
+            ord("'"): "&apos;",
+            ord("\r"): "&#xD;",  # Preserves Carriage Return inside attributes
+            ord("\n"): "&#xA;",  # Preserves Line Feed / Newline inside attributes
+            ord("\t"): "&#x9;",  # Preserves Tab characters inside attributes
+        }
+
+        # Escape control characters (0x00 - 0x1F) excluding \t, \n, \r
+        for char_code in range(32):
+            if char_code not in (9, 10, 13):
+                # Replace invalid ASCII control characters with numeric hex entities
+                translation_table[char_code] = f"&#x{char_code:X};"
+
+        return val.translate(translation_table)
 
     @staticmethod
     def _normalize(name: Any) -> str:
@@ -557,7 +585,7 @@ class InformaticaTransformer:
         fields, ports = self._mirror_ports(node, upstream_ids)
 
         predicate = node.properties.get("predicate")
-        condition_text = self.to_informatica_expr(predicate) if predicate is not None else "TRUE"
+        condition_text = self.sanitize_xml_attribute(self.to_informatica_expr(predicate)) if predicate is not None else "TRUE"
 
         transformation_name = self._next_name("FIL")
         transformation = Transformation(
