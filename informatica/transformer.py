@@ -453,42 +453,26 @@ class InformaticaTransformer:
         props = node.properties
         table_name = self._normalize(props.get("name") or f"SRC_{node.id}")
         alias = props.get("alias") or table_name
-        referenced = self._alias_columns.get(str(alias).lower(), set())
 
-        source = self._registry.sources.get(table_name)
-        if source is None:
-            source = Source(
-                name=table_name,
-                database_type=(props.get("db") or props.get("catalog") or "Unknown") or "Unknown",
-                fields=[
-                    SourceField(
-                        name=col,
-                        datatype="string",
-                        precision="255",
-                        nullable=Nullable.NULL.value,
-                    )
-                    for col in sorted(referenced)
-                ],
-            )
-            self._sources[table_name] = source
-        else:
-            existing = {f for f in source.column_names}
-            for col in sorted(referenced - existing):
-                source.fields.append(
-                    SourceField(
-                        name=col,
-                        datatype="string",
-                        precision="255",
-                        nullable=Nullable.NULL.value,
-                    )
+        source_table = self._registry.sources.get(table_name)
+        
+        if source_table is None:
+            raise KeyError(f"{table_name} is missing from source registry")
+
+        source = Source(
+            name=table_name,
+            database_type=(props.get("db") or props.get("catalog") or "Unknown") or "Unknown",
+            fields=[
+                SourceField(
+                    name=col.field_name,
+                    datatype=col.field_dtype,
+                    precision=col.field_dtype_params.get("p") or col.field_dtype_params.get("n") or "",
+                    nullable="TRUE" if col.field_constraints.get("NotNullColumnConstraint") else "FALSE",
                 )
-
-        if not referenced:
-            self._warn(
-                f"Source '{table_name}' (node {node.id}, alias '{alias}') has no "
-                "referenced columns anywhere in the DAG; its field list is empty "
-                "and must be filled in from the real source catalog."
-            )
+                for col in source_table.fields
+            ],
+        )
+        self._sources[table_name] = source
 
         instance_name = self._unique_name(self._normalize(alias))
         instance = Instance(
@@ -518,37 +502,26 @@ class InformaticaTransformer:
         props = node.properties
         table_name = self._normalize(props.get("name") or f"TRGT_{node.id}")
         alias = props.get("alias") or table_name
-        referenced = self._alias_columns.get(str(alias).lower(), set())
 
-        target = self._targets.get(table_name)
+        target_table = self._registry.targets.get(table_name)
         
-        if target is None:
-            target = Target(
-                name=table_name,
-                database_type=(props.get("db") or props.get("catalog") or "Unknown") or "Unknown",
-                fields=[
-                    Target(
-                        name=col,
-                        datatype="string",
-                        precision="255",
-                        nullable=Nullable.NULL.value,
-                    )
-                    for col in sorted(referenced)
-                ],
-            )
-            self._targets[table_name] = target
-        else:
-            existing = {f.name for f in target.fields}
-            for col in sorted(referenced - existing):
-                target.fields.append(
-                    Target(
-                        name=col,
-                        datatype="string",
-                        precision="255",
-                        nullable=Nullable.NULL.value,
-                    )
+        if target_table is None:
+            raise KeyError(f"{table_name} is missing from target registry")
+
+        target = Target(
+            name=table_name,
+            database_type=(props.get("db") or props.get("catalog") or "Unknown") or "Unknown",
+            fields=[
+                TargetField(
+                    name=col.field_name,
+                    datatype=col.field_dtype,
+                    precision=col.field_dtype_params.get("p") or col.field_dtype_params.get("n") or "",
+                    nullable="TRUE" if col.field_constraints.get("NotNullColumnConstraint") else "FALSE",
                 )
-            self._targets[table_name] = target
+                for col in target_table.fields
+            ],
+        )
+        self._targets[table_name] = target
 
         instance_name = self._unique_name(self._normalize(alias))
         instance = Instance(
@@ -568,7 +541,7 @@ class InformaticaTransformer:
             for f in target.fields
         }
         self._instance_ports[node.id] = ports
-        self._required_inputs[node.id] = None
+        self._required_inputs[node.id] = set()
     # ------------------------------------------------------------------
     # Shared helper: mirror every upstream port through unchanged
     # (used by JOIN and FILTER, both of which pass every incoming
