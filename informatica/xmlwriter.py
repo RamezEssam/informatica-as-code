@@ -9,6 +9,7 @@ from xml.dom import minidom
 if TYPE_CHECKING:
     from informatica.models import Connector, Instance, Source, Transformation, TransformField
     from informatica.transformer import TransformResult
+    from helper.registry import RegistryProvider
 
 
 class MappingXmlWriter:
@@ -21,11 +22,13 @@ class MappingXmlWriter:
 
     def __init__(
         self,
+        registry: RegistryProvider,
         repository_name: str = "REP_DEV",
         sources_folder_name: str = "FOL_SOURCES",
         mapping_folder_name: Optional[str] = None,
         dbd_name: str = "FlatFile",
     ) -> None:
+        self.registry = registry
         self.repository_name = repository_name
         self.sources_folder_name = sources_folder_name
         # Default mapping folder to sources folder if not explicitly provided
@@ -48,7 +51,7 @@ class MappingXmlWriter:
             "REPOSITORY",
             {
                 "NAME": self.repository_name,
-                "VERSION": "184",
+                "VERSION": "189",
                 "CODEPAGE": "UTF-8",
                 "DATABASETYPE": "Oracle",
             },
@@ -64,7 +67,11 @@ class MappingXmlWriter:
 
         # 1. Write Sources into sources_folder
         for source in result.sources:
-            self._build_source_element(sources_folder, source)
+            self._build_source_element(sources_folder, source, self.registry)
+            
+        # 1. Write Target into sources_folder
+        for target in result.targets:
+            self._build_target_element(sources_folder, target, self.registry)
 
         # 2. Write Mapping Container into mapping_folder
         mapping = result.mapping
@@ -140,10 +147,45 @@ class MappingXmlWriter:
             },
         )
 
-    def _build_source_element(self, parent: ET.Element, source: Source) -> None:
+    def _build_source_element(self, parent: ET.Element, source: Source, registry: RegistryProvider) -> None:
         source_elem = ET.SubElement(
             parent,
             "SOURCE",
+            {
+                "NAME": source.name,
+                "BUSINESSNAME": "",
+                "DATABASETYPE": source.database_type,
+                "DBDNAME": self.dbd_name,
+                "OBJECTVERSION": "1",
+                "OWNERNAME": "",
+            },
+        )
+        for idx, field in enumerate(source.fields, start=1):
+            ET.SubElement(
+                source_elem,
+                "SOURCEFIELD",
+                {
+                    "NAME": field.name,
+                    "BUSINESSNAME": "",
+                    "DATATYPE": field.datatype,
+                    "FIELDNUMBER": str(idx),
+                    "FIELDPOSITION": str(idx),
+                    "FIELDPROPERTY": "0",
+                    "KEYTYPE": "NOT A KEY",
+                    "LENGTH": str(field.precision or "255"),
+                    "LEVEL": "0",
+                    "NULLABLE": str(field.nullable or "NULL"),
+                    "PICTURETEXT": "",
+                    "PRECISION": str(field.precision or "255"),
+                    "SCALE": str(field.scale or "0"),
+                    "HIDDEN": "NO",
+                },
+            )
+            
+    def _build_target_element(self, parent: ET.Element, source: Source, registry: RegistryProvider) -> None:
+        source_elem = ET.SubElement(
+            parent,
+            "TARGET",
             {
                 "NAME": source.name,
                 "BUSINESSNAME": "",

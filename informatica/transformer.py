@@ -90,11 +90,14 @@ from informatica.models import (
     PortType,
     Source,
     SourceField,
+    Target,
+    TargetField,
     Transformation,
     TransformField,
     TransformFieldAttribute,
 )
 from logical.dag import DagEdge, DagNode, LogicalDag
+from helper.registry import RegistryProvider
 
 __all__ = ["InformaticaTransformer", "TransformResult", "transform_dag"]
 
@@ -178,6 +181,7 @@ class TransformResult:
 
     mapping: Mapping
     sources: list[Source] = field(default_factory=list)
+    targets: list[Target] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
 
@@ -234,7 +238,7 @@ class InformaticaTransformer:
     # Public entry point
     # ------------------------------------------------------------------
 
-    def transform(self, dag: LogicalDag, mapping_name: str = "m_GENERATED") -> TransformResult:
+    def transform(self, dag: LogicalDag, registry: RegistryProvider, mapping_name: str = "m_GENERATED") -> TransformResult:
         """Transform `dag` into a `TransformResult`.
 
         Nodes are visited in topological order so that every node's
@@ -243,6 +247,7 @@ class InformaticaTransformer:
         self._reset()
         self._dag = dag
         self._alias_columns = self._collect_alias_columns(dag)
+        self._registry = registry
 
         for node in self._topological_order(dag):
             op = self._op_name(node)
@@ -263,6 +268,7 @@ class InformaticaTransformer:
         return TransformResult(
             mapping=mapping,
             sources=list(self._sources.values()),
+            targets=list(self._targets.values()),
             warnings=list(self._warnings),
         )
 
@@ -299,10 +305,12 @@ class InformaticaTransformer:
         self._transformations: list[Transformation] = []
         self._connectors: list[Connector] = []
         self._sources: dict[str, Source] = {}
+        self._targets: dict[str, Target] = {}
 
         self._used_names: set[str] = set()
         self._name_counters: dict[str, int] = {}
         self._warnings: list[str] = []
+        self._registry = None
 
     def _warn(self, message: str) -> None:
         self._warnings.append(message)
@@ -447,7 +455,7 @@ class InformaticaTransformer:
         alias = props.get("alias") or table_name
         referenced = self._alias_columns.get(str(alias).lower(), set())
 
-        source = self._sources.get(table_name)
+        source = self._registry.sources.get(table_name)
         if source is None:
             source = Source(
                 name=table_name,
@@ -464,7 +472,7 @@ class InformaticaTransformer:
             )
             self._sources[table_name] = source
         else:
-            existing = {f.name for f in source.fields}
+            existing = {f for f in source.column_names}
             for col in sorted(referenced - existing):
                 source.fields.append(
                     SourceField(
@@ -501,7 +509,66 @@ class InformaticaTransformer:
         }
         self._instance_ports[node.id] = ports
         self._required_inputs[node.id] = set()
+        
+    # ------------------------------------------------------------------
+    # Node handlers: TARGET
+    # ------------------------------------------------------------------
+        
+    def _handle_target(self, node: DagNode) -> None:
+        props = node.properties
+        table_name = self._normalize(props.get("name") or f"TRGT_{node.id}")
+        alias = props.get("alias") or table_name
+        referenced = self._alias_columns.get(str(alias).lower(), set())
 
+        target = self._targets.get(table_name)
+        
+        if target is None:
+            target = Target(
+                name=table_name,
+                database_type=(props.get("db") or props.get("catalog") or "Unknown") or "Unknown",
+                fields=[
+                    Target(
+                        name=col,
+                        datatype="string",
+                        precision="255",
+                        nullable=Nullable.NULL.value,
+                    )
+                    for col in sorted(referenced)
+                ],
+            )
+            self._targets[table_name] = target
+        else:
+            existing = {f.name for f in target.fields}
+            for col in sorted(referenced - existing):
+                target.fields.append(
+                    Target(
+                        name=col,
+                        datatype="string",
+                        precision="255",
+                        nullable=Nullable.NULL.value,
+                    )
+                )
+            self._targets[table_name] = target
+
+        instance_name = self._unique_name(self._normalize(alias))
+        instance = Instance(
+            name=instance_name,
+            type=InstanceType.TARGET.value,
+            transformation_name=target.name,
+        )
+        self._instances[node.id] = instance
+
+        ports = {
+            f.name: TransformField(
+                name=f.name,
+                datatype=f.datatype or "string",
+                port_type=PortType.OUTPUT.value,
+                precision=f.precision or "255",
+            )
+            for f in target.fields
+        }
+        self._instance_ports[node.id] = ports
+        self._required_inputs[node.id] = None
     # ------------------------------------------------------------------
     # Shared helper: mirror every upstream port through unchanged
     # (used by JOIN and FILTER, both of which pass every incoming
@@ -1090,6 +1157,6 @@ class InformaticaTransformer:
 # ============================================================================
 
 
-def transform_dag(dag: LogicalDag, mapping_name: str = "m_GENERATED") -> TransformResult:
+def transform_dag(dag: LogicalDag, registry: RegistryProvider, mapping_name: str = "m_GENERATED") -> TransformResult:
     """One-shot convenience wrapper around `InformaticaTransformer().transform()`."""
-    return InformaticaTransformer().transform(dag, mapping_name=mapping_name)
+    return InformaticaTransformer().transform(dag, registry=registry, mapping_name=mapping_name)

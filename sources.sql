@@ -1,0 +1,54 @@
+CREATE TABLE dm_property(
+	AREA_NAME nvarchar(50) NOT NULL,
+	DEVELOPER_NAME nvarchar(50) NOT NULL,
+	PROPERTY_TYPE nvarchar(50) NOT NULL,
+	FINISHING nvarchar(50) NULL,
+	ID bigint NOT NULL,
+	MAX_PRICE decimal(18,5) NULL,
+	MIN_PRICE decimal(18,5) NULL,
+	MIN_UNIT_AREA float null,
+	MAX_UNIT_AREA flaot null,
+	PAYMENT_PLAN_YEARS int null,
+	PAYMENT_PLAN_DOWNPAYMENT decimal(18,5) NULL,
+	PAYMENT_PLAN_SINGLE_INSTALLMENT_AMOUNT decimal(18,5) NULL,
+	DELIVERY_DATE date,
+	VALID_FROM datetime
+)
+
+--####
+
+CREATE TABLE domain_property(
+	AREA_NAME nvarchar(50) NOT NULL,
+	DEVELOPER_NAME nvarchar(50) NOT NULL,
+	PROPERTY_TYPE nvarchar(50) NOT NULL,
+	FINISHING nvarchar(50) NULL,
+	ID bigint NOT NULL,
+	MAX_PRICE decimal(18,5) NULL,
+	MIN_PRICE decimal(18,5) NULL,
+	MIN_UNIT_AREA float null,
+	MAX_UNIT_AREA flaot null,
+	PAYMENT_PLAN_YEARS int null,
+	PAYMENT_PLAN_DOWNPAYMENT decimal(18,5) NULL,
+	PAYMENT_PLAN_SINGLE_INSTALLMENT_AMOUNT decimal(18,5) NULL,
+	DELIVERY_DATE date,
+	VALID_FROM datetime
+)
+
+--####
+
+CREATE TABLE STG_ORDERS(
+	ID bigint NOT NULL,
+	ORDER_DATE datetime NOT NULL,
+	ORDER_AMOUNT decimal(18,5) NOT NULL
+)
+
+--####
+
+
+CREATE TABLE STG_PRINTS(
+	ORDER_ID bigint NOT NULL,
+	ORDER_STATUS varchar(200) NOT NULL
+)
+
+ 
+ 

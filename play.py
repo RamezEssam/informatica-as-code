@@ -6,6 +6,7 @@ from typing import Any
 from logical.compiler import LogicalPlanCompiler
 from informatica.transformer import transform_dag
 from informatica.xmlwriter import MappingXmlWriter
+from helper.registry import RegistryProvider
 
 
 
@@ -22,14 +23,18 @@ query_text = read_query("query.sql")
 
 ast = parse_one(query_text)
 
-
+registry = RegistryProvider("sources.sql", "targets.sql")
 
 compiler = LogicalPlanCompiler()
-dag = compiler.compile(ast)
+dag = compiler.compile(ast, target_name="PROPERTY_ANALYTICS")
 
-transformed = transform_dag(dag)
+#pprint.pp(dag)
+
+transformed = transform_dag(dag, registry)
+
+pprint.pp(transformed)
 
 
-writer = MappingXmlWriter(repository_name="REP_PROD", sources_folder_name="Shared_metadata", mapping_folder_name="PROM_PRE_BFD_EOD", dbd_name="DB_DLH")
+writer = MappingXmlWriter(repository_name="REP_PROD", sources_folder_name="Shared_metadata", mapping_folder_name="PROM_PRE_BFD_EOD", dbd_name="DB_DLH", registry = registry)
 writer.write_to_file(transformed, "m_CUSTOMER_SUMMARY.xml")
 

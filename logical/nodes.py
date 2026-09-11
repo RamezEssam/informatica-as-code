@@ -6,6 +6,9 @@ class Op(Enum):
     # Relational sources
     SOURCE = "SOURCE"
     VALUES = "VALUES"
+    
+    #Relational targets
+    TARGET = "TARGET"
 
     # Relational transformations
     FILTER = "FILTER"

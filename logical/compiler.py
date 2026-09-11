@@ -383,6 +383,7 @@ class LogicalPlanCompiler:
         )
 
         return node
+            
 
     # ------------------------------------------------------------------
     # FILTER
@@ -405,10 +406,30 @@ class LogicalPlanCompiler:
         )
 
         return node
+        
+    # ------------------------------------------------------------------
+    # TARGET
+    # ------------------------------------------------------------------
+    
+    def _add_target(self, projection, target_name):
+        
+        node = self.dag.add_node(
+            Op.TARGET, 
+            name=target_name,
+            columns=projection.properties.get("expressions")
+
+        )
+        
+        self.dag.connect(
+            projection,
+            node
+        )
 
     # ------------------------------------------------------------------
     # RELATIONS
     # ------------------------------------------------------------------
+    
+
 
     def _compile_subquery(
         self,
@@ -657,12 +678,19 @@ class LogicalPlanCompiler:
 
     def compile(
         self,
-        expression: exp.Expression
+        expression: exp.Expression,
+        target_name: str
+        
     ) -> LogicalDag:
 
         self._compile_query(
             expression
         )
+        
+        if self.dag._next_id - 1 > 0:
+            last_projection = self.dag.nodes[self.dag._next_id - 1]
+            if last_projection.op == Op.PROJECT:
+                self._add_target(last_projection, target_name)
 
         return self.dag
 
