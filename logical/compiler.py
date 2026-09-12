@@ -24,6 +24,7 @@ class LogicalPlanCompiler:
             select.args.get("group") is not None
             or next(select.find_all(exp.AggFunc), None) is not None
         )
+        
 
     # ------------------------------------------------------------------
     # Window
@@ -291,11 +292,15 @@ class LogicalPlanCompiler:
         self,
         left: DagNode,
         join: exp.Join,
+        filters: exp.Where,
+        columns,
         cte_scope
     ):
 
         right = self._compile_relation(
             join.this,
+            filters,
+            columns,
             cte_scope
         )
 
@@ -429,11 +434,33 @@ class LogicalPlanCompiler:
     # RELATIONS
     # ------------------------------------------------------------------
     
+    def _get_filters_for_table(
+        self,
+        where: exp.Where,
+        table: exp.Table,
+    ) -> exp.Expression | None:
 
+        table_name = table.name
+        table_alias = table.alias
+
+        def is_table_local(node: exp.Expression) -> bool:
+            for column in node.find_all(exp.Column):
+                if column.table not in (table_alias, table_name):
+                    return False
+
+            return True
+
+        expression = where.this
+
+        if is_table_local(expression):
+            return expression
+
+        return None
 
     def _compile_subquery(
         self,
         subquery: exp.Subquery,
+        filters: exp.Where,
         cte_scope
     ):
 
@@ -445,6 +472,8 @@ class LogicalPlanCompiler:
     def _compile_table(
         self,
         table: exp.Table,
+        filters: exp.Where,
+        columns: list[exp.Column],
         cte_scope
     ):
         
@@ -453,14 +482,34 @@ class LogicalPlanCompiler:
         
         if cte_node is not None:
             return cte_node
+        
 
-        return self.dag.add_node(
+        alias_or_name = table.alias if table.args.get("alias") else table.name
+        
+        source = self.dag.add_node(
             Op.SOURCE,
             name=table.name,
-            alias=table.alias_or_name,
+            alias=alias_or_name,
             catalog=table.catalog,
             db=table.db
         )
+        
+        table_filters = self._get_filters_for_table(filters, table)
+        sq = self.dag.add_node(
+            Op.SOURCE_QUALIFIER,
+            name=f"SQ_Shortcut_to_{table.name}",
+            predicate=table_filters,
+            fields=[col for col in columns if col.table == alias_or_name] 
+        )
+        
+        self.dag.connect(
+            source,
+            sq
+        )
+        
+        return sq
+
+
 
     def _compile_values(
         self,
@@ -488,14 +537,16 @@ class LogicalPlanCompiler:
     def _compile_relation(
         self,
         relation,
+        filters,
+        columns,
         cte_scope
     ):
 
         if isinstance(relation, exp.Table):
-            return self._compile_table(relation, cte_scope)
+            return self._compile_table(relation, filters, columns, cte_scope)
 
         if isinstance(relation, exp.Subquery):
-            return self._compile_subquery(relation, cte_scope)
+            return self._compile_subquery(relation, filters, cte_scope)
 
         if isinstance(relation, exp.Values):
             return self._compile_values(relation)
@@ -513,6 +564,8 @@ class LogicalPlanCompiler:
     def _compile_from(
         self,
         from_clause,
+        filters,
+        columns,
         cte_scope
     ):
 
@@ -530,6 +583,8 @@ class LogicalPlanCompiler:
 
         return self._compile_relation(
             relation,
+            filters,
+            columns,
             cte_scope
         )
 
@@ -557,9 +612,12 @@ class LogicalPlanCompiler:
         # --------------------------------------------------------------
         # FROM
         # --------------------------------------------------------------
-        
+        columns = list(select.find_all(exp.Column))
+        print(columns)
         current = self._compile_from(
             select.args.get("from_"),
+            select.args.get("where"),
+            columns,
             cte_scope
         )
         
@@ -574,6 +632,8 @@ class LogicalPlanCompiler:
             current = self._compile_join(
                 current,
                 join,
+                select.args.get("where"),
+                columns,
                 cte_scope
             )
 
@@ -582,8 +642,8 @@ class LogicalPlanCompiler:
         # --------------------------------------------------------------
 
         where = select.args.get("where")
-
-        if where:
+        is_from_subquery = isinstance(select.args.get("from_").this, exp.Subquery)
+        if where and is_from_subquery:
 
             current = self._add_filter(
                 current,

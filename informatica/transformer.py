@@ -494,6 +494,39 @@ class InformaticaTransformer:
         self._instance_ports[node.id] = ports
         self._required_inputs[node.id] = set()
         
+        
+    # ------------------------------------------------------------------
+    # Node handlers: SOURCE QUALIFIER
+    # ------------------------------------------------------------------
+    def _handle_source_qualifier(self, node: DagNode) -> None:
+        upstream_ids = self._dag.inputs(node) if self._dag else []
+        fields, ports = self._mirror_ports(node, upstream_ids)
+        if node.properties.get("fields"):
+            #print([tf.name for tf in node.properties.get("fields")])
+            referenced_fields = [tf.name.upper() for tf in node.properties.get("fields")]
+            fields = [f for f in fields if f.name in referenced_fields]
+            ports = {name: tf for name, tf in ports.items() if name in referenced_fields}
+
+        predicate = node.properties.get("predicate")
+        condition_text = self.sanitize_xml_attribute(self.to_informatica_expr(predicate)) if predicate is not None else "TRUE"
+        transformation_name = node.properties.get("name")
+        transformation = Transformation(
+            name=transformation_name,
+            type="Source Qualifer",
+            fields=fields,
+            table_attributes=[Attribute(name="Source Filter", value=condition_text)],
+        )
+        self._transformations.append(transformation)
+
+        instance = Instance(
+            name=transformation_name,
+            type=InstanceType.TRANSFORMATION.value,
+            transformation_type="Source Qualifer",
+            transformation_name=transformation_name,
+        )
+        self._instances[node.id] = instance
+        self._instance_ports[node.id] = ports
+        self._required_inputs[node.id] = None  # full pass-through        
     # ------------------------------------------------------------------
     # Node handlers: TARGET
     # ------------------------------------------------------------------

@@ -5,6 +5,7 @@ class Op(Enum):
 
     # Relational sources
     SOURCE = "SOURCE"
+    SOURCE_QUALIFIER = "SOURCE_QUALIFIER"
     VALUES = "VALUES"
     
     #Relational targets
