@@ -22,10 +22,10 @@ query_text = read_query("sq.sql")
 
 ast = parse_one(query_text)
 
-#pprint.pp(ast)
+pprint.pp(ast)
 
-compiler = LogicalPlanCompiler()
-dag = compiler.compile(ast, target_name="PROPERTY_ANALYTICS")
+# compiler = LogicalPlanCompiler()
+# dag = compiler.compile(ast, target_name="PROPERTY_ANALYTICS")
 
-pprint.pp(dag)
+# pprint.pp(dag)
 

@@ -29,7 +29,7 @@ registry = RegistryProvider("sources.sql", "targets.sql")
 compiler = LogicalPlanCompiler()
 dag = compiler.compile(ast, target_name="PROPERTY_ANALYTICS")
 
-#pprint.pp(dag)
+pprint.pp(dag)
 
 transformed = transform_dag(dag, registry)
 

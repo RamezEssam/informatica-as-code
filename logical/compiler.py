@@ -189,11 +189,13 @@ class LogicalPlanCompiler:
 
     def _add_distinct(
         self,
-        input_node: DagNode
+        input_node: DagNode,
+        columns: list[exp.Column]
     ):
 
         node = self.dag.add_node(
-            Op.DISTINCT
+            Op.DISTINCT,
+            columns=columns
         )
 
         self.dag.connect(
@@ -294,6 +296,7 @@ class LogicalPlanCompiler:
         join: exp.Join,
         filters: exp.Where,
         columns,
+        is_distinct,
         cte_scope
     ):
 
@@ -301,6 +304,7 @@ class LogicalPlanCompiler:
             join.this,
             filters,
             columns,
+            is_distinct,
             cte_scope
         )
 
@@ -474,6 +478,7 @@ class LogicalPlanCompiler:
         table: exp.Table,
         filters: exp.Where,
         columns: list[exp.Column],
+        is_distinct: bool,
         cte_scope
     ):
         
@@ -499,6 +504,7 @@ class LogicalPlanCompiler:
             Op.SOURCE_QUALIFIER,
             name=f"SQ_Shortcut_to_{table.name}",
             predicate=table_filters,
+            is_distinct=is_distinct,
             fields=[col for col in columns if col.table == alias_or_name] 
         )
         
@@ -539,11 +545,12 @@ class LogicalPlanCompiler:
         relation,
         filters,
         columns,
+        is_distinct,
         cte_scope
     ):
 
         if isinstance(relation, exp.Table):
-            return self._compile_table(relation, filters, columns, cte_scope)
+            return self._compile_table(relation, filters, columns,is_distinct, cte_scope)
 
         if isinstance(relation, exp.Subquery):
             return self._compile_subquery(relation, filters, cte_scope)
@@ -566,6 +573,7 @@ class LogicalPlanCompiler:
         from_clause,
         filters,
         columns,
+        is_distinct,
         cte_scope
     ):
 
@@ -585,6 +593,7 @@ class LogicalPlanCompiler:
             relation,
             filters,
             columns,
+            is_distinct,
             cte_scope
         )
 
@@ -617,6 +626,7 @@ class LogicalPlanCompiler:
             select.args.get("from_"),
             select.args.get("where"),
             columns,
+            True if select.args.get("distinct") else False,
             cte_scope
         )
         
@@ -633,6 +643,7 @@ class LogicalPlanCompiler:
                 join,
                 select.args.get("where"),
                 columns,
+                False,
                 cte_scope
             )
 
@@ -687,7 +698,8 @@ class LogicalPlanCompiler:
         if select.args.get("distinct"):
 
             current = self._add_distinct(
-                current
+                current,
+                columns
             )
 
         # --------------------------------------------------------------

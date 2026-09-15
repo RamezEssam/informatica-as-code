@@ -514,7 +514,10 @@ class InformaticaTransformer:
             name=transformation_name,
             type="Source Qualifer",
             fields=fields,
-            table_attributes=[Attribute(name="Source Filter", value=condition_text)],
+            table_attributes=[
+                Attribute(name="Source Filter", value=condition_text),
+                Attribute(name="Select Distinct", value="YES" if node.properties.get("is_distinct") else "NO")
+            ],
         )
         self._transformations.append(transformation)
 
@@ -576,7 +579,7 @@ class InformaticaTransformer:
             for f in target.fields
         }
         self._instance_ports[node.id] = ports
-        self._required_inputs[node.id] = set()
+        self._required_inputs[node.id] = None
     # ------------------------------------------------------------------
     # Shared helper: mirror every upstream port through unchanged
     # (used by JOIN and FILTER, both of which pass every incoming
@@ -860,7 +863,69 @@ class InformaticaTransformer:
         self._instances[node.id] = instance
         self._instance_ports[node.id] = ports
         self._required_inputs[node.id] = consumed
+        
+    # ------------------------------------------------------------------
+    # Node handlers: DISTINCT
+    # ------------------------------------------------------------------
+    def _handle_distinct(self, node: DagNode) -> None:
+        upstream_ids = self._dag.inputs(node) if self._dag else []
+        props = node.properties
+        fields: list[TransformField] = []
+        ports: dict[str, TransformField] = {}
+        consumed: set[str] = set()
 
+        for col in props.get("columns", []):
+            names = self._extract_column_names(col)
+            consumed |= names
+            for name in names:
+                if name in ports:
+                    continue
+                upstream_field = self._lookup_upstream_field(upstream_ids, name)
+                tf = TransformField(
+                    name=name,
+                    datatype=upstream_field.datatype if upstream_field else "string",
+                    port_type=PortType.INPUT_OUTPUT.value,
+                    precision=upstream_field.precision if upstream_field else "255",
+                    scale=upstream_field.scale if upstream_field else None,
+                    attributes=[TransformFieldAttribute(name="GROUP BY", value="YES")],
+                )
+                ports[name] = tf
+                fields.append(tf)
+
+        for agg in props.get("aggregates", []):
+            expr = _arg(agg, "expression")
+            alias = _arg(agg, "alias")
+            name = self._normalize(alias) if alias else f"AGG_{len(fields) + 1}"
+            if name in ports:
+                name = self._unique_field_name(name, ports)
+            consumed |= self._extract_column_names(expr)
+            expr_text = self.to_informatica_expr(expr)
+            datatype, precision, scale = self._guess_datatype(expr)
+            tf = TransformField(
+                name=name,
+                datatype=datatype,
+                port_type=PortType.OUTPUT.value,
+                precision=precision,
+                scale=scale,
+                expression=expr_text,
+                expression_type="GENERAL",
+            )
+            ports[name] = tf
+            fields.append(tf)
+
+        transformation_name = self._next_name("AGG")
+        transformation = Transformation(name=transformation_name, type="Aggregator", fields=fields)
+        self._transformations.append(transformation)
+
+        instance = Instance(
+            name=transformation_name,
+            type=InstanceType.TRANSFORMATION.value,
+            transformation_type="Aggregator",
+            transformation_name=transformation_name,
+        )
+        self._instances[node.id] = instance
+        self._instance_ports[node.id] = ports
+        self._required_inputs[node.id] = consumed
     # ------------------------------------------------------------------
     # Datatype heuristics
     # ------------------------------------------------------------------
