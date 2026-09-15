@@ -613,7 +613,6 @@ class LogicalPlanCompiler:
         # FROM
         # --------------------------------------------------------------
         columns = list(select.find_all(exp.Column))
-        print(columns)
         current = self._compile_from(
             select.args.get("from_"),
             select.args.get("where"),

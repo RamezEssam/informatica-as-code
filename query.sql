@@ -47,10 +47,10 @@ FROM
 		end "INSTALLMENT_FREQUENCY_RATIO"
 	from dm_property tbl_p
 	LEFT JOIN domain_property dm_p
-		on tbl_p.SK = dm_p.ID
+		on tbl_p.SK = dm_p.ID1
 	where tbl_p."IS_CURRENT"
 )p
 
 LEFT JOIN cte
-	on p.ID = cte.a
+	on p.ID = cte.ORDER_ID
 GROUP BY p."AREA_NAME",p."DEVELOPER_NAME",p."PROPERTY_TYPE", p."FINISHING", cte.b

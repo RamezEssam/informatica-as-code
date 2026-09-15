@@ -467,6 +467,7 @@ class InformaticaTransformer:
                     name=col.field_name,
                     datatype=col.field_dtype,
                     precision=col.field_dtype_params.get("p") or col.field_dtype_params.get("n") or "",
+                    scale=col.field_dtype_params.get("s") or "",
                     nullable="TRUE" if col.field_constraints.get("NotNullColumnConstraint") else "FALSE",
                 )
                 for col in source_table.fields
@@ -502,7 +503,6 @@ class InformaticaTransformer:
         upstream_ids = self._dag.inputs(node) if self._dag else []
         fields, ports = self._mirror_ports(node, upstream_ids)
         if node.properties.get("fields"):
-            #print([tf.name for tf in node.properties.get("fields")])
             referenced_fields = [tf.name.upper() for tf in node.properties.get("fields")]
             fields = [f for f in fields if f.name in referenced_fields]
             ports = {name: tf for name, tf in ports.items() if name in referenced_fields}
@@ -549,6 +549,7 @@ class InformaticaTransformer:
                     name=col.field_name,
                     datatype=col.field_dtype,
                     precision=col.field_dtype_params.get("p") or col.field_dtype_params.get("n") or "",
+                    scale=col.field_dtype_params.get("s") or "",
                     nullable="TRUE" if col.field_constraints.get("NotNullColumnConstraint") else "FALSE",
                 )
                 for col in target_table.fields
@@ -570,6 +571,7 @@ class InformaticaTransformer:
                 datatype=f.datatype or "string",
                 port_type=PortType.OUTPUT.value,
                 precision=f.precision or "255",
+                scale=f.scale or ""
             )
             for f in target.fields
         }

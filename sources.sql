@@ -37,7 +37,7 @@ CREATE TABLE domain_property(
 --####
 
 CREATE TABLE STG_ORDERS(
-	ID bigint NOT NULL,
+	ORDER_ID bigint NOT NULL,
 	ORDER_DATE datetime NOT NULL,
 	ORDER_AMOUNT decimal(18,5) NOT NULL
 )
