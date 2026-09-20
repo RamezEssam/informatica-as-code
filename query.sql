@@ -3,7 +3,7 @@ with cte as (
 	FROM STG_ORDERS a
 	LEFT JOIN STG_PRINTS b
 		on a.ORDER_ID = b.ORDER_ID
-		AND a.STATUS = 'Complete'
+		AND b.ORDER_STATUS = 'Complete'
 	WHERE a.ORDER_DATE BETWEEN '20260101' and '20260530'
 )
 
@@ -47,7 +47,7 @@ FROM
 		end "INSTALLMENT_FREQUENCY_RATIO"
 	from dm_property tbl_p
 	LEFT JOIN domain_property dm_p
-		on tbl_p.SK = dm_p.ID1
+		on tbl_p.ID = dm_p.ID1
 	where tbl_p."IS_CURRENT"
 )p
 

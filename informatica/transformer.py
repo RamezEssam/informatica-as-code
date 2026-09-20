@@ -81,6 +81,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from informatica.models import (
+    AssociatedSourceInstance,
     Attribute,
     Connector,
     InstanceType,
@@ -92,6 +93,7 @@ from informatica.models import (
     SourceField,
     Target,
     TargetField,
+    TargetLoadOrder,
     Transformation,
     TransformField,
     TransformFieldAttribute,
@@ -264,6 +266,7 @@ class InformaticaTransformer:
             transformations=self._transformations,
             instances=list(self._instances.values()),
             connectors=self._connectors,
+            target_load_order=self._target_load_order,
         )
         return TransformResult(
             mapping=mapping,
@@ -306,6 +309,7 @@ class InformaticaTransformer:
         self._connectors: list[Connector] = []
         self._sources: dict[str, Source] = {}
         self._targets: dict[str, Target] = {}
+        self._target_load_order: list[TargetLoadOrder] = []
 
         self._used_names: set[str] = set()
         self._name_counters: dict[str, int] = {}
@@ -350,6 +354,28 @@ class InformaticaTransformer:
     @staticmethod
     def _normalize(name: Any) -> str:
         return str(name).strip().strip('"').strip("'").upper()
+
+    @staticmethod
+    def _port_precision(datatype: str | None, precision: str | None) -> str:
+        """Return a legal PowerCenter port precision for catalog-derived fields."""
+        dtype = (datatype or "").upper()
+        if dtype in {"DATE", "DATETIME", "DATETIME2", "TIMESTAMP", "TIME"}:
+            return str(precision or "29")
+        if dtype == "BIGINT":
+            return str(precision or "19")
+        if dtype in {"INT", "INTEGER", "SMALLINT", "TINYINT"}:
+            return str(precision or "10")
+        if dtype in {"FLOAT", "DOUBLE", "REAL"}:
+            return str(precision or "15")
+        if dtype in {"DECIMAL", "NUMERIC", "NUMBER"}:
+            return str(precision or "28")
+        return str(precision or "255")
+
+    @staticmethod
+    def _port_scale(datatype: str | None, scale: str | None) -> str:
+        if (datatype or "").upper() in {"DATE", "DATETIME", "DATETIME2", "TIMESTAMP", "TIME"}:
+            return str(scale or "9")
+        return str(scale or "0")
 
     def _unique_name(self, base: str) -> str:
         candidate = base or "INST"
@@ -461,14 +487,14 @@ class InformaticaTransformer:
 
         source = Source(
             name=table_name,
-            database_type=(props.get("db") or props.get("catalog") or "Unknown") or "Unknown",
+            database_type=(props.get("db") or props.get("catalog") or "Oracle") or "Oracle",
             fields=[
                 SourceField(
                     name=col.field_name,
                     datatype=col.field_dtype,
                     precision=col.field_dtype_params.get("p") or col.field_dtype_params.get("n") or "",
                     scale=col.field_dtype_params.get("s") or "",
-                    nullable="TRUE" if col.field_constraints.get("NotNullColumnConstraint") else "FALSE",
+                    nullable="NOTNULL" if col.field_constraints.get("NotNullColumnConstraint") else "NULL",
                 )
                 for col in source_table.fields
             ],
@@ -488,7 +514,8 @@ class InformaticaTransformer:
                 name=f.name,
                 datatype=f.datatype or "string",
                 port_type=PortType.OUTPUT.value,
-                precision=f.precision or "255",
+                precision=self._port_precision(f.datatype, f.precision),
+                scale=self._port_scale(f.datatype, f.scale),
             )
             for f in source.fields
         }
@@ -508,11 +535,13 @@ class InformaticaTransformer:
             ports = {name: tf for name, tf in ports.items() if name in referenced_fields}
 
         predicate = node.properties.get("predicate")
-        condition_text = self.sanitize_xml_attribute(self.to_informatica_expr(predicate)) if predicate is not None else "TRUE"
+        # ElementTree performs XML escaping while serializing.  Escaping here
+        # would turn '&' into the literal text '&amp;' in the repository.
+        condition_text = self.to_informatica_expr(predicate) if predicate is not None else "TRUE"
         transformation_name = node.properties.get("name")
         transformation = Transformation(
             name=transformation_name,
-            type="Source Qualifer",
+            type="Source Qualifier",
             fields=fields,
             table_attributes=[
                 Attribute(name="Source Filter", value=condition_text),
@@ -524,8 +553,14 @@ class InformaticaTransformer:
         instance = Instance(
             name=transformation_name,
             type=InstanceType.TRANSFORMATION.value,
-            transformation_type="Source Qualifer",
+            transformation_type="Source Qualifier",
             transformation_name=transformation_name,
+            associated_source_instances=[
+                AssociatedSourceInstance(name=self._instances[uid].name)
+                for uid in upstream_ids
+                if self._instances.get(uid) is not None
+                and self._instances[uid].type == InstanceType.SOURCE.value
+            ],
         )
         self._instances[node.id] = instance
         self._instance_ports[node.id] = ports
@@ -546,14 +581,14 @@ class InformaticaTransformer:
 
         target = Target(
             name=table_name,
-            database_type=(props.get("db") or props.get("catalog") or "Unknown") or "Unknown",
+            database_type=(props.get("db") or props.get("catalog") or "Oracle") or "Oracle",
             fields=[
                 TargetField(
                     name=col.field_name,
                     datatype=col.field_dtype,
                     precision=col.field_dtype_params.get("p") or col.field_dtype_params.get("n") or "",
                     scale=col.field_dtype_params.get("s") or "",
-                    nullable="TRUE" if col.field_constraints.get("NotNullColumnConstraint") else "FALSE",
+                    nullable="NOTNULL" if col.field_constraints.get("NotNullColumnConstraint") else "NULL",
                 )
                 for col in target_table.fields
             ],
@@ -567,14 +602,15 @@ class InformaticaTransformer:
             transformation_name=target.name,
         )
         self._instances[node.id] = instance
+        self._target_load_order.append(TargetLoadOrder(target_instance=instance_name, order=str(len(self._target_load_order) + 1)))
 
         ports = {
             f.name: TransformField(
                 name=f.name,
                 datatype=f.datatype or "string",
-                port_type=PortType.OUTPUT.value,
-                precision=f.precision or "255",
-                scale=f.scale or ""
+                port_type=PortType.INPUT.value,
+                precision=self._port_precision(f.datatype, f.precision),
+                scale=self._port_scale(f.datatype, f.scale),
             )
             for f in target.fields
         }
@@ -612,6 +648,89 @@ class InformaticaTransformer:
                 self._connector_alias[(node.id, uid, name)] = final_name
         return fields, ports
 
+    def _source_aliases_for_node(self, node_id: int) -> set[str]:
+        """Find the SQL source aliases that feed a DAG node."""
+        if self._dag is None:
+            return set()
+        node = self._dag.nodes.get(node_id)
+        if node is None:
+            return set()
+        if self._op_name(node) == "SOURCE":
+            return {self._normalize(node.properties.get("alias") or node.properties.get("name") or "")}
+        aliases: set[str] = set()
+        for upstream_id in self._dag.inputs(node):
+            aliases |= self._source_aliases_for_node(upstream_id)
+        return aliases
+
+    def _join_operand(self, node: DagNode, value: Any, upstream_ids: list[int], master_id: int) -> tuple[str, int | None]:
+        """Render a join operand and resolve a qualified SQL column to its port."""
+        if type(value).__name__ != "Column":
+            return self.to_informatica_expr(value), None
+        identifier = _arg(value, "this")
+        column_name = self._normalize(_arg(identifier, "this", ""))
+        table = _arg(value, "table")
+        table_name = self._normalize(_arg(table, "this", "")) if table is not None else ""
+        candidates = [uid for uid in upstream_ids if not table_name or table_name in self._source_aliases_for_node(uid)]
+        # CTE aliases are not necessarily source-table aliases by the time a
+        # logical JOIN is built.  A unique port name is still an unambiguous
+        # way to identify its incoming branch.
+        if len(candidates) != 1:
+            by_port = [uid for uid in upstream_ids if column_name in self._instance_ports.get(uid, {})]
+            if len(by_port) == 1:
+                candidates = by_port
+        if len(candidates) != 1:
+            return column_name, None
+        upstream_id = candidates[0]
+        port_name = self._connector_alias.get((node.id, upstream_id, column_name), column_name)
+        return port_name, upstream_id
+
+    def _join_condition(self, node: DagNode, expression: Any, upstream_ids: list[int], master_id: int) -> str:
+        """Emit master-port-first conditions using collision-safe port names."""
+        cls = type(expression).__name__
+        if cls in {"And", "Or"}:
+            left = self._join_condition(node, _arg(expression, "this"), upstream_ids, master_id)
+            right = self._join_condition(node, _arg(expression, "expression"), upstream_ids, master_id)
+            return f"{left} {'AND' if cls == 'And' else 'OR'} {right}"
+        operators = {"EQ": "=", "NEQ": "!=", "GT": ">", "GTE": ">=", "LT": "<", "LTE": "<="}
+        if cls in operators:
+            left, left_source = self._join_operand(node, _arg(expression, "this"), upstream_ids, master_id)
+            right, right_source = self._join_operand(node, _arg(expression, "expression"), upstream_ids, master_id)
+            if right_source == master_id and left_source != master_id:
+                left, right = right, left
+            return f"{left} {operators[cls]} {right}"
+        return self.to_informatica_expr(expression)
+
+    def _join_sources(self, node: DagNode, expression: Any, upstream_ids: list[int], master_id: int) -> set[int]:
+        sources: set[int] = set()
+        for part in _walk(expression):
+            if type(part).__name__ == "Column":
+                _, source = self._join_operand(node, part, upstream_ids, master_id)
+                if source is not None:
+                    sources.add(source)
+        return sources
+
+    @staticmethod
+    def _and_terms(expression: Any) -> list[Any]:
+        if type(expression).__name__ != "And":
+            return [expression]
+        return InformaticaTransformer._and_terms(_arg(expression, "this")) + InformaticaTransformer._and_terms(_arg(expression, "expression"))
+
+    def _append_source_filter(self, upstream_id: int, condition: str) -> bool:
+        instance = self._instances.get(upstream_id)
+        if instance is None or instance.transformation_type != "Source Qualifier":
+            return False
+        transformation = next((t for t in self._transformations if t.name == instance.transformation_name), None)
+        if transformation is None:
+            return False
+        existing = next((a for a in transformation.table_attributes if a.name == "Source Filter"), None)
+        if existing is None:
+            transformation.table_attributes.append(Attribute(name="Source Filter", value=condition))
+        elif existing.value in {"", "TRUE"}:
+            existing.value = condition
+        else:
+            existing.value = f"({existing.value}) AND ({condition})"
+        return True
+
     # ------------------------------------------------------------------
     # Node handlers: JOIN
     # ------------------------------------------------------------------
@@ -621,8 +740,27 @@ class InformaticaTransformer:
         upstream_ids = self._dag.inputs(node) if self._dag else []
         fields, ports = self._mirror_ports(node, upstream_ids)
 
+        # A Joiner requires one input group to be the master group.  SQL's
+        # right input is master for INNER/LEFT joins; reverse that for RIGHT.
+        # FULL joins still need manual review in PowerCenter, but remain
+        # structurally valid with the right branch as master.
+        if upstream_ids:
+            master_id = upstream_ids[0] if str(props.get("kind", "")).upper() == "RIGHT" else upstream_ids[-1]
+            for original_name in self._instance_ports.get(master_id, {}):
+                final_name = self._connector_alias.get((node.id, master_id, original_name), original_name)
+                if final_name in ports:
+                    ports[final_name].port_type = "INPUT/OUTPUT/MASTER"
+
         condition_expr = props.get("on")
-        condition_text = self.to_informatica_expr(condition_expr) if condition_expr is not None else ""
+        join_terms: list[str] = []
+        if condition_expr is not None and upstream_ids:
+            for term in self._and_terms(condition_expr):
+                term_sources = self._join_sources(node, term, upstream_ids, master_id)
+                term_text = self._join_condition(node, term, upstream_ids, master_id)
+                if len(term_sources) == 1 and self._append_source_filter(next(iter(term_sources)), term_text):
+                    continue
+                join_terms.append(term_text)
+        condition_text = " AND ".join(join_terms)
 
         if props.get("using"):
             self._warn(
@@ -663,7 +801,7 @@ class InformaticaTransformer:
         fields, ports = self._mirror_ports(node, upstream_ids)
 
         predicate = node.properties.get("predicate")
-        condition_text = self.sanitize_xml_attribute(self.to_informatica_expr(predicate)) if predicate is not None else "TRUE"
+        condition_text = self.to_informatica_expr(predicate) if predicate is not None else "TRUE"
 
         transformation_name = self._next_name("FIL")
         transformation = Transformation(
@@ -779,8 +917,29 @@ class InformaticaTransformer:
             ports[name] = tf
             fields.append(tf)
 
+        # Every referenced upstream field must exist as an INPUT (or
+        # INPUT/OUTPUT) port in an Expression transformation.  Previously we
+        # connected into output-only ports, which PowerCenter correctly rejects.
+        input_fields: list[TransformField] = []
+        for name in sorted(consumed):
+            upstream_field = self._lookup_upstream_field(upstream_ids, name)
+            if upstream_field is None:
+                self._warn(f"Expression node {node.id} references unknown input port '{name}'.")
+                continue
+            output = ports.get(name)
+            if output is not None:
+                output.port_type = PortType.INPUT_OUTPUT.value
+                continue
+            input_fields.append(TransformField(
+                name=name,
+                datatype=upstream_field.datatype,
+                port_type=PortType.INPUT.value,
+                precision=upstream_field.precision,
+                scale=upstream_field.scale,
+            ))
+
         transformation_name = self._next_name("EXP")
-        transformation = Transformation(name=transformation_name, type="Expression", fields=fields)
+        transformation = Transformation(name=transformation_name, type="Expression", fields=input_fields + fields)
         self._transformations.append(transformation)
 
         instance = Instance(
