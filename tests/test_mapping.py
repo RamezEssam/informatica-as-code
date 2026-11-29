@@ -1,0 +1,375 @@
+"""End-to-end tests: SQL -> mapping XML, checked structurally and for the
+specific transformations each SQL construct must produce.
+
+Run with:  python -m unittest discover -s tests -t .
+"""
+
+from __future__ import annotations
+
+import os
+import unittest
+import xml.etree.ElementTree as ET
+from datetime import datetime
+
+from helper.registry import RegistryProvider
+from informatica.validate import validate_mapping_xml
+from logical.errors import InvalidSqlError, UnsupportedSqlError
+from main import build_mapping_xml
+
+HERE = os.path.dirname(__file__)
+FIXTURES = os.path.join(HERE, "fixtures")
+REGISTRY = RegistryProvider(os.path.join(FIXTURES, "sources.sql"), os.path.join(FIXTURES, "targets.sql"))
+
+
+def read_fixture(name: str) -> str:
+    with open(os.path.join(FIXTURES, name), encoding="utf-8") as f:
+        return f.read()
+
+
+WRITER = {"creation_date": datetime(2026, 1, 1), "folder_uuid": "00000000-0000-0000-0000-000000000000"}
+
+
+class Mapping:
+    """Parsed generated mapping with small query helpers."""
+
+    def __init__(self, xml: str, warnings: list[str]):
+        self.xml = xml
+        self.warnings = warnings
+        self.root = ET.fromstring(xml.split("\n", 2)[2])
+        self.mapping = self.root.find(".//MAPPING")
+
+    def transformations(self, type_: str | None = None) -> list[ET.Element]:
+        return [t for t in self.mapping.findall("TRANSFORMATION") if type_ is None or t.get("TYPE") == type_]
+
+    def one(self, type_: str) -> ET.Element:
+        found = self.transformations(type_)
+        assert len(found) == 1, f"expected one {type_}, found {[t.get('NAME') for t in found]}"
+        return found[0]
+
+    @staticmethod
+    def attr(t: ET.Element, name: str) -> str:
+        return next(a.get("VALUE") for a in t.findall("TABLEATTRIBUTE") if a.get("NAME") == name)
+
+    @staticmethod
+    def ports(t: ET.Element) -> dict[str, ET.Element]:
+        return {f.get("NAME"): f for f in t.findall("TRANSFORMFIELD")}
+
+    def expressions(self) -> list[str]:
+        return [f.get("EXPRESSION") for f in self.mapping.iter("TRANSFORMFIELD") if f.get("EXPRESSION")]
+
+    def connectors_to(self, instance: str) -> list[tuple[str, str, str]]:
+        return [(c.get("FROMINSTANCE"), c.get("FROMFIELD"), c.get("TOFIELD"))
+                for c in self.mapping.findall("CONNECTOR") if c.get("TOINSTANCE") == instance]
+
+
+def build(sql: str, target: str = "ORDERS_OUT", dialect: str | None = None, **kwargs) -> Mapping:
+    xml, warnings = build_mapping_xml(sql, REGISTRY, target, f"m_{target}", dialect=dialect, dbd_name="DB_TEST",
+                                      repository="REP_TEST", folder="TEST", writer_options=WRITER, **kwargs)
+    default = "Shortcut_to_{name}" if kwargs.get("shared_folder") else "{name}"
+    problems = validate_mapping_xml(xml, REGISTRY, kwargs.get("source_ref_format") or default,
+                                    kwargs.get("target_ref_format") or default, kwargs.get("shared_folder"))
+    assert not problems, "\n".join(problems)
+    return Mapping(xml, warnings)
+
+
+class DocumentShape(unittest.TestCase):
+    def test_only_a_mapping_is_emitted(self):
+        m = build("SELECT o.ORDER_ID FROM STG_ORDERS o")
+        self.assertIsNone(m.root.find(".//SOURCE"))
+        self.assertIsNone(m.root.find(".//TARGET"))
+        self.assertIsNone(m.root.find(".//SHORTCUT"))
+        self.assertEqual(m.root.get("REPOSITORY_VERSION"), "189.98")
+        source = next(i for i in m.mapping.findall("INSTANCE") if i.get("TYPE") == "SOURCE")
+        self.assertEqual((source.get("TRANSFORMATION_NAME"), source.get("DBDNAME")), ("STG_ORDERS", "DB_TEST"))
+        self.assertEqual(m.mapping[-1].tag, "ERPINFO")
+
+    def test_shortcut_reference_names(self):
+        m = build("SELECT o.ORDER_ID FROM STG_ORDERS o", source_ref_format="Shortcut_to_{name}",
+                  target_ref_format="Shortcut_to_{name}")
+        names = {i.get("TYPE"): i.get("TRANSFORMATION_NAME") for i in m.mapping.findall("INSTANCE")}
+        self.assertEqual(names["SOURCE"], "Shortcut_to_STG_ORDERS")
+        self.assertEqual(names["TARGET"], "Shortcut_to_ORDERS_OUT")
+        self.assertEqual(m.one("Source Qualifier").get("NAME"), "SQ_Shortcut_to_STG_ORDERS")
+
+    def test_shared_folder_declares_shortcuts_not_definitions(self):
+        m = build(read_fixture("property_analytics.sql"), target="PROPERTY_ANALYTICS", shared_folder="Shared_metadata")
+        self.assertIsNone(m.root.find(".//SOURCE"))
+        self.assertIsNone(m.root.find(".//TARGET"))
+        folder = m.root.find(".//FOLDER")
+        self.assertEqual([child.tag for child in folder][0], "MAPPING")
+        shortcuts = {s.get("NAME"): s.attrib for s in folder.findall("SHORTCUT")}
+        self.assertEqual(shortcuts["Shortcut_to_dm_property"], {
+            "COMMENTS": "", "DBDNAME": "DB_TEST", "FOLDERNAME": "Shared_metadata", "NAME": "Shortcut_to_dm_property",
+            "OBJECTSUBTYPE": "Source Definition", "OBJECTTYPE": "SOURCE", "REFERENCEDDBD": "DB_TEST",
+            "REFERENCETYPE": "LOCAL", "REFOBJECTNAME": "dm_property", "REPOSITORYNAME": "REP_TEST",
+            "VERSIONNUMBER": "1"})
+        self.assertEqual(shortcuts["Shortcut_to_PROPERTY_ANALYTICS"]["OBJECTSUBTYPE"], "Target Definition")
+        self.assertNotIn("DBDNAME", shortcuts["Shortcut_to_PROPERTY_ANALYTICS"])
+        self.assertEqual(len(shortcuts), 5)   # 4 sources + 1 target, each declared once
+
+    def test_target_fields_keep_catalog_case(self):
+        m = build(read_fixture("property_analytics.sql"),
+                  target="PROPERTY_ANALYTICS")
+        fed = {to for _, _, to in m.connectors_to("PROPERTY_ANALYTICS")}
+        self.assertIn("analysis_date", fed)
+        self.assertIn("total_inventory_value_M_EGP", fed)
+        self.assertEqual(len(fed), 25)
+
+    def test_output_is_deterministic(self):
+        sql = "SELECT o.ORDER_ID FROM STG_ORDERS o"
+        self.assertEqual(build(sql).xml, build(sql).xml)
+
+
+class SourceQualifiers(unittest.TestCase):
+    def test_query_without_where(self):
+        m = build("SELECT ORDER_ID FROM STG_ORDERS")
+        self.assertEqual(self.attr_filter(m), "")
+
+    def test_unqualified_where_is_pushed_and_its_columns_are_not_ports(self):
+        m = build("SELECT ORDER_ID FROM STG_ORDERS WHERE ORDER_AMOUNT > 5")
+        sq = m.one("Source Qualifier")
+        self.assertEqual(m.attr(sq, "Source Filter"), "ORDER_AMOUNT > 5")
+        self.assertEqual(list(m.ports(sq)), ["ORDER_ID"])
+        self.assertEqual(m.transformations("Filter"), [])
+
+    def test_filter_is_native_sql(self):
+        m = build("SELECT o.ORDER_ID FROM STG_ORDERS o WHERE o.ORDER_ID IN (1, 2) AND o.ORDER_ID IS NOT NULL "
+                  "AND o.ORDER_DATE >= '2026-01-01'", dialect="tsql")
+        self.assertEqual(self.attr_filter(m),
+                         "(ORDER_ID IN (1, 2)) AND (NOT ORDER_ID IS NULL) AND (ORDER_DATE >= '2026-01-01')")
+
+    def test_in_subquery_runs_inside_source_filter(self):
+        m = build("SELECT o.ORDER_ID FROM STG_ORDERS o WHERE o.ORDER_ID IN "
+                  "(SELECT p.ORDER_ID FROM STG_PRINTS p WHERE p.ORDER_STATUS = 'x')")
+        self.assertEqual(self.attr_filter(m), "STG_ORDERS.ORDER_ID IN (SELECT p.order_id AS order_id FROM "
+                                              "stg_prints AS p WHERE p.order_status = 'x')")
+        self.assertEqual(len(m.transformations("Source Qualifier")), 1)
+
+    def test_select_distinct_single_table(self):
+        m = build("SELECT DISTINCT o.ORDER_ID FROM STG_ORDERS o WHERE o.ORDER_AMOUNT > 1")
+        self.assertEqual(m.attr(m.one("Source Qualifier"), "Select Distinct"), "YES")
+        self.assertEqual(m.transformations("Aggregator"), [])
+
+    @staticmethod
+    def attr_filter(m: Mapping) -> str:
+        return m.attr(m.one("Source Qualifier"), "Source Filter")
+
+
+class Joins(unittest.TestCase):
+    def test_left_join_is_master_outer_with_right_side_as_master(self):
+        m = build("SELECT a.ORDER_ID, b.ORDER_STATUS FROM STG_ORDERS a LEFT JOIN STG_PRINTS b "
+                  "ON a.ORDER_ID = b.ORDER_ID AND b.ORDER_STATUS = 'Complete'")
+        joiner = m.one("Joiner")
+        self.assertEqual(m.attr(joiner, "Join Type"), "Master Outer Join")
+        self.assertEqual(m.attr(joiner, "Join Condition"), "ORDER_ID1 = ORDER_ID")
+        self.assertEqual(m.ports(joiner)["ORDER_ID1"].get("PORTTYPE"), "INPUT/OUTPUT/MASTER")
+        prints = next(t for t in m.transformations("Source Qualifier") if "PRINTS" in t.get("NAME"))
+        self.assertEqual(m.attr(prints, "Source Filter"), "ORDER_STATUS = 'Complete'")
+
+    def test_condition_on_preserved_side_guards_the_join_key(self):
+        m = build("SELECT a.ORDER_ID, b.ORDER_STATUS FROM STG_ORDERS a LEFT JOIN STG_PRINTS b "
+                  "ON a.ORDER_ID = b.ORDER_ID AND a.ORDER_AMOUNT > 10")
+        orders = next(t for t in m.transformations("Source Qualifier") if "ORDERS" in t.get("NAME"))
+        self.assertEqual(m.attr(orders, "Source Filter"), "")  # must not drop unmatched rows
+        self.assertIn("IIF(ORDER_AMOUNT > 10, ORDER_ID, NULL)", m.expressions())
+
+    def test_where_on_null_supplying_side_runs_after_the_join(self):
+        m = build("SELECT a.ORDER_ID FROM STG_ORDERS a LEFT JOIN STG_PRINTS b ON a.ORDER_ID = b.ORDER_ID "
+                  "WHERE b.ORDER_STATUS = 'x'")
+        self.assertEqual(m.attr(m.one("Filter"), "Filter Condition"), "ORDER_STATUS = 'x'")
+
+    def test_right_and_full_joins(self):
+        m = build("SELECT a.ORDER_ID FROM STG_ORDERS a RIGHT JOIN STG_PRINTS b ON a.ORDER_ID = b.ORDER_ID")
+        joiner = m.one("Joiner")
+        self.assertEqual(m.attr(joiner, "Join Type"), "Master Outer Join")
+        masters = {f.get("NAME") for f in joiner.findall("TRANSFORMFIELD")
+                   if f.get("PORTTYPE") == "INPUT/OUTPUT/MASTER"}
+        master_sources = {src for src, _, to in m.connectors_to(joiner.get("NAME")) if to in masters}
+        self.assertEqual(master_sources, {"SQ_STG_ORDERS"})   # the left (null-supplying) side is master
+        m = build("SELECT a.ORDER_ID FROM STG_ORDERS a FULL JOIN STG_PRINTS b ON a.ORDER_ID = b.ORDER_ID")
+        self.assertEqual(m.attr(m.one("Joiner"), "Join Type"), "Full Outer Join")
+
+    def test_cross_table_where_is_kept(self):
+        m = build("SELECT a.ORDER_ID, b.ORDER_STATUS FROM STG_ORDERS a JOIN STG_PRINTS b "
+                  "ON a.ORDER_ID = b.ORDER_ID WHERE a.ORDER_AMOUNT > b.ORDER_ID")
+        self.assertEqual(m.attr(m.one("Filter"), "Filter Condition"), "ORDER_AMOUNT > ORDER_ID1")
+
+    def test_comma_join_uses_where_equality(self):
+        m = build("SELECT a.ORDER_ID, b.ORDER_STATUS FROM STG_ORDERS a, STG_PRINTS b WHERE a.ORDER_ID = b.ORDER_ID")
+        self.assertEqual(m.attr(m.one("Joiner"), "Join Condition"), "ORDER_ID1 = ORDER_ID")
+        self.assertEqual(m.transformations("Filter"), [])
+
+    def test_cross_join_uses_a_constant_key(self):
+        m = build("SELECT a.ORDER_ID, b.ORDER_STATUS FROM STG_ORDERS a CROSS JOIN STG_PRINTS b")
+        self.assertEqual(m.attr(m.one("Joiner"), "Join Condition"), "JOIN_KEY11 = JOIN_KEY1")
+
+    def test_same_column_name_from_both_sides_is_not_confused(self):
+        m = build("SELECT b.ORDER_ID, a.ORDER_AMOUNT FROM STG_ORDERS a JOIN STG_PRINTS b ON a.ORDER_ID = b.ORDER_ID")
+        joiner = m.one("Joiner")
+        from_b = {to for src, _, to in m.connectors_to(joiner.get("NAME")) if src == "SQ_STG_PRINTS"}
+        self.assertEqual(from_b, {"ORDER_ID1"})            # b's ORDER_ID, renamed in the Joiner
+        select = m.ports(next(t for t in m.transformations("Expression")))
+        self.assertEqual(select["ORDER_ID"].get("EXPRESSION"), "ORDER_ID1")
+
+    def test_key_datatypes_are_aligned(self):
+        m = build("SELECT a.ORDER_ID FROM STG_ORDERS a JOIN STG_PRINTS b ON a.ORDER_ID = b.ORDER_STATUS")
+        self.assertIn("TO_CHAR(ORDER_ID)", m.expressions())
+
+    def test_self_join_of_a_cte_reads_the_table_twice(self):
+        m = build("WITH c AS (SELECT o.ORDER_ID, o.ORDER_AMOUNT FROM STG_ORDERS o) "
+                  "SELECT x.ORDER_ID, y.ORDER_AMOUNT FROM c x JOIN c y ON x.ORDER_ID = y.ORDER_ID")
+        self.assertEqual(len(m.transformations("Source Qualifier")), 2)
+
+    def test_non_equi_outer_join_is_rejected(self):
+        with self.assertRaises(UnsupportedSqlError):
+            build("SELECT a.ORDER_ID FROM STG_ORDERS a LEFT JOIN STG_PRINTS b ON a.ORDER_ID > b.ORDER_ID")
+
+
+class Aggregation(unittest.TestCase):
+    def test_aggregator_has_input_ports_for_aggregated_columns(self):
+        m = build("SELECT o.ORDER_ID, SUM(o.ORDER_AMOUNT) AS TOTAL, COUNT(*) AS CNT FROM STG_ORDERS o "
+                  "GROUP BY o.ORDER_ID HAVING SUM(o.ORDER_AMOUNT) > 100")
+        agg = m.ports(m.one("Aggregator"))
+        self.assertEqual(agg["ORDER_ID"].get("EXPRESSIONTYPE"), "GROUPBY")
+        self.assertEqual(agg["ORDER_AMOUNT"].get("PORTTYPE"), "INPUT")
+        self.assertEqual(agg["TOTAL"].get("EXPRESSION"), "SUM(ORDER_AMOUNT)")
+        self.assertEqual(agg["CNT"].get("EXPRESSION"), "COUNT(*)")
+        self.assertEqual(m.attr(m.one("Filter"), "Filter Condition"), "TOTAL > 100")
+
+    def test_group_by_expression_is_computed_first(self):
+        m = build("SELECT YEAR(o.ORDER_DATE) AS RN, COUNT(*) AS CNT FROM STG_ORDERS o GROUP BY YEAR(o.ORDER_DATE)")
+        self.assertIn("GET_DATE_PART(ORDER_DATE, 'YYYY')", m.expressions())
+        agg = m.ports(m.one("Aggregator"))
+        self.assertEqual(agg["GROUP_KEY1"].get("EXPRESSIONTYPE"), "GROUPBY")
+
+    def test_ungrouped_column_is_rejected(self):
+        with self.assertRaises(InvalidSqlError):
+            build("SELECT o.ORDER_ID, o.ORDER_DATE, COUNT(*) AS CNT FROM STG_ORDERS o GROUP BY o.ORDER_ID")
+
+    def test_count_distinct_is_rejected(self):
+        with self.assertRaises(UnsupportedSqlError):
+            build("SELECT COUNT(DISTINCT o.ORDER_ID) AS CNT FROM STG_ORDERS o")
+
+    def test_conditional_aggregate_and_percentile(self):
+        m = build("SELECT COUNT(*) FILTER (WHERE o.ORDER_AMOUNT > 1) AS CNT, "
+                  "PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY o.ORDER_AMOUNT) AS TOTAL FROM STG_ORDERS o")
+        self.assertIn("COUNT(*, ORDER_AMOUNT > 1)", m.expressions())
+        self.assertIn("PERCENTILE(ORDER_AMOUNT, 90.0)", m.expressions())
+
+    def test_distinct_after_join_groups_on_selected_columns(self):
+        m = build("SELECT DISTINCT b.ORDER_STATUS FROM STG_ORDERS a JOIN STG_PRINTS b ON a.ORDER_ID = b.ORDER_ID")
+        agg = m.one("Aggregator")
+        self.assertEqual([f.get("NAME") for f in agg.findall("TRANSFORMFIELD")], ["ORDER_STATUS"])
+        for sq in m.transformations("Source Qualifier"):
+            self.assertEqual(m.attr(sq, "Select Distinct"), "NO")
+
+
+class Clauses(unittest.TestCase):
+    def test_order_by_limit_offset(self):
+        m = build("SELECT o.ORDER_ID FROM STG_ORDERS o ORDER BY o.ORDER_AMOUNT DESC LIMIT 3 OFFSET 2")
+        sorter = m.ports(m.one("Sorter"))
+        self.assertEqual(sorter["SORT_KEY1"].get("SORTDIRECTION"), "DESCENDING")
+        self.assertEqual(m.attr(m.one("Filter"), "Filter Condition"), "ROW_NUMBER > 2 AND ROW_NUMBER <= 5")
+
+    def test_tsql_top(self):
+        m = build("SELECT TOP 5 o.ORDER_ID FROM STG_ORDERS o ORDER BY o.ORDER_ID", dialect="tsql")
+        self.assertEqual(m.attr(m.one("Filter"), "Filter Condition"), "ROW_NUMBER <= 5")
+        self.assertEqual(m.attr(m.one("Sorter"), "Null Treated Low"), "YES")
+
+    def test_cte_chain(self):
+        m = build("WITH x AS (SELECT a.ORDER_ID FROM STG_ORDERS a WHERE a.ORDER_AMOUNT > 1), "
+                  "y AS (SELECT x.ORDER_ID FROM x) SELECT y.ORDER_ID FROM y")
+        sq = m.one("Source Qualifier")
+        self.assertEqual(m.attr(sq, "Source Filter"), "ORDER_AMOUNT > 1")
+
+    def test_derived_table_filter_compares_dates(self):
+        m = build("SELECT d.ORDER_DATE FROM (SELECT o.ORDER_DATE, o.ORDER_AMOUNT + 1 AS X FROM STG_ORDERS o) d "
+                  "WHERE d.ORDER_DATE >= '2026-01-31' AND d.X > 3")
+        self.assertEqual(m.attr(m.one("Filter"), "Filter Condition"),
+                         "ORDER_DATE >= TO_DATE('2026-01-31', 'YYYY-MM-DD') AND X > 3")
+
+    def test_window_functions(self):
+        m = build("SELECT o.ORDER_ID, ROW_NUMBER() OVER (PARTITION BY o.ORDER_DATE ORDER BY o.ORDER_AMOUNT) AS RN, "
+                  "LAG(o.ORDER_AMOUNT) OVER (PARTITION BY o.ORDER_DATE ORDER BY o.ORDER_AMOUNT) AS PREV_AMOUNT "
+                  "FROM STG_ORDERS o")
+        sorter = m.ports(m.one("Sorter"))
+        self.assertEqual([n for n, f in sorter.items() if f.get("ISSORTKEY") == "YES"], ["ORDER_DATE", "ORDER_AMOUNT"])
+        window = next(t for t in m.transformations("Expression") if t.get("NAME").endswith("WINDOW"))
+        types = {f.get("NAME"): f.get("PORTTYPE") for f in window.findall("TRANSFORMFIELD")}
+        self.assertEqual(types["v_ROW_NUMBER"], "LOCAL VARIABLE")
+
+    def test_unsupported_window_function(self):
+        with self.assertRaises(UnsupportedSqlError):
+            build("SELECT SUM(o.ORDER_AMOUNT) OVER (PARTITION BY o.ORDER_ID) AS TOTAL FROM STG_ORDERS o")
+
+
+class SetOperations(unittest.TestCase):
+    def test_union_all(self):
+        m = build("SELECT a.ORDER_ID FROM STG_ORDERS a UNION ALL SELECT b.ORDER_ID FROM STG_PRINTS b "
+                  "UNION ALL SELECT c.ORDER_ID FROM STG_ORDERS c")
+        union = m.one("Custom Transformation")
+        self.assertEqual(union.get("TEMPLATENAME"), "Union Transformation")
+        self.assertEqual(len(union.findall("GROUP")), 4)
+        self.assertEqual(m.transformations("Aggregator"), [])
+
+    def test_union_is_distinct(self):
+        m = build("SELECT a.ORDER_ID FROM STG_ORDERS a UNION SELECT b.ORDER_ID FROM STG_PRINTS b")
+        self.assertEqual(len(m.transformations("Aggregator")), 1)
+
+    def test_intersect_and_except(self):
+        m = build("SELECT a.ORDER_ID FROM STG_ORDERS a INTERSECT SELECT b.ORDER_ID FROM STG_PRINTS b")
+        self.assertEqual(m.attr(m.one("Joiner"), "Join Type"), "Normal Join")
+        m = build("SELECT a.ORDER_ID FROM STG_ORDERS a EXCEPT SELECT b.ORDER_ID FROM STG_PRINTS b")
+        self.assertEqual(m.attr(m.one("Joiner"), "Join Type"), "Master Outer Join")
+        self.assertEqual(m.attr(m.one("Filter"), "Filter Condition"), "ISNULL(MATCHED)")
+
+
+class Expressions(unittest.TestCase):
+    def test_functions_keep_all_arguments(self):
+        m = build("SELECT o.ORDER_ID, COALESCE(o.ORDER_AMOUNT, 0) AS ORDER_AMOUNT, "
+                  "SUBSTRING(CAST(o.ORDER_ID AS VARCHAR(20)), 1, 3) || 'x' AS LABEL FROM STG_ORDERS o")
+        self.assertIn("IIF(ISNULL(ORDER_AMOUNT_IN), 0, ORDER_AMOUNT_IN)", m.expressions())
+        self.assertIn("SUBSTR(TO_CHAR(ORDER_ID), 1, 3) || 'x'", m.expressions())
+
+    def test_predicates_in_filter(self):
+        m = build("SELECT d.LABEL FROM (SELECT o.ORDER_ID, CAST(o.ORDER_ID AS VARCHAR(20)) AS LABEL FROM STG_ORDERS o) d "
+                  "WHERE d.ORDER_ID IN (1, 2) AND d.LABEL LIKE '1_%' AND d.LABEL <> 'it''s'")
+        self.assertEqual(m.attr(m.one("Filter"), "Filter Condition"),
+                         "IN(ORDER_ID, 1, 2) AND REG_MATCH(LABEL, '1..*') AND LABEL <> 'it' || CHR(39) || 's'")
+
+    def test_tsql_date_functions(self):
+        m = build("SELECT DATEDIFF(day, o.ORDER_DATE, GETDATE()) AS CNT, DATEADD(month, 1, o.ORDER_DATE) AS ORDER_DATE "
+                  "FROM STG_ORDERS o", dialect="tsql")
+        self.assertIn("DATE_DIFF(SYSDATE, ORDER_DATE_IN, 'DD')", m.expressions())
+        self.assertIn("ADD_TO_DATE(ORDER_DATE_IN, 'MM', 1)", m.expressions())
+
+    def test_unknown_function_is_rejected(self):
+        with self.assertRaises(UnsupportedSqlError):
+            build("SELECT SOME_UDF(o.ORDER_ID) AS LABEL FROM STG_ORDERS o")
+
+
+class Rejections(unittest.TestCase):
+    def test_invalid_queries(self):
+        cases = {
+            "SELECT o.NOPE FROM STG_ORDERS o": InvalidSqlError,
+            "SELECT x.A FROM NOT_A_TABLE x": InvalidSqlError,
+            "SELECT 1 AS ORDER_ID": UnsupportedSqlError,
+            "SELECT (SELECT MAX(p.ORDER_ID) FROM STG_PRINTS p) AS ORDER_ID FROM STG_ORDERS o": UnsupportedSqlError,
+            "SELECT a.ORDER_ID FROM STG_ORDERS a JOIN STG_PRINTS b ON a.ORDER_ID = b.ORDER_ID "
+            "WHERE a.ORDER_ID IN (SELECT c.ORDER_ID FROM STG_PRINTS c WHERE c.ORDER_STATUS = b.ORDER_STATUS)":
+                UnsupportedSqlError,
+            "SELECT o.ORDER_AMOUNT AS NOT_IN_TARGET FROM STG_ORDERS o": InvalidSqlError,
+        }
+        for sql, error in cases.items():
+            with self.subTest(sql=sql), self.assertRaises(error):
+                build(sql)
+
+    def test_sample_query_against_its_catalog_is_valid(self):
+        m = build(read_fixture("property_analytics.sql"),
+                  target="PROPERTY_ANALYTICS")
+        self.assertEqual(len(m.transformations("Joiner")), 3)
+        self.assertFalse(any("UNSUPPORTED" in e for e in m.expressions()))
+
+
+if __name__ == "__main__":
+    unittest.main()

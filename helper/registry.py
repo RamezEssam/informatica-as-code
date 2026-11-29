@@ -1,148 +1,142 @@
+"""Catalog of the source and target tables that already exist in the
+PowerCenter folder.
+
+The catalog is read from plain ``CREATE TABLE`` scripts.  It is only used to
+resolve and validate column references and to give ports the right
+datatypes; no SOURCE/TARGET definitions are emitted from it.
+"""
+
 from __future__ import annotations
 
-import dataclasses
-import enum
-from collections import deque
 from dataclasses import dataclass, field
-from typing import Any
-from sqlglot import parse_one, exp
-import pprint
 
+from sqlglot import exp, parse
+
+from informatica.datatypes import InfaType, from_native
 
 
 @dataclass
 class TableField:
     field_name: str
-    field_dtype: str
-    field_dtype_params: dict[str, str]
-    field_constraints: dict[str, bool]
+    field_dtype: str                       # native type, e.g. "nvarchar"
+    precision: int | None = None
+    scale: int | None = None
+    nullable: bool = True
+
+    @property
+    def infa_type(self) -> InfaType:
+        return from_native(self.field_dtype, self.precision, self.scale)
+
 
 @dataclass
 class TableSchema:
-    
-    table_name: str
-    fields: list[TableField]
+    table_name: str                        # exact name of the definition in the repository
+    fields: list[TableField] = field(default_factory=list)
 
-@dataclass(init=False)
+    def field(self, name: str) -> TableField | None:
+        wanted = name.lower()
+        return next((f for f in self.fields if f.field_name.lower() == wanted), None)
+
+
 class RegistryProvider:
-    
-    sources_file: str
-    targets_file: str
-    seperator: str
-    
-    sources: dict[str, TableSchema]
-    targets: dict[str, TableSchema]
-    
-    
-    def __init__(self, sources_file: str, targets_file: str, seperator: str = "--####"):
+    """Reads source and target table definitions from DDL files.
+
+    Each file may contain several ``CREATE TABLE`` statements, separated by
+    ``;`` or by the legacy ``--####`` marker.
+    """
+
+    def __init__(self, sources_file: str, targets_file: str, seperator: str = "--####", dialect: str | None = None):
         self.sources_file = sources_file
         self.targets_file = targets_file
         self.seperator = seperator
-        self._param_dtypes = set(["VARCHAR", "NVARCHAR", "CHAR", "NCHAR", "VARBINARY", "BINARY", "DECIMAL", "DATETIME", "DATETIME2" ,"TIME", "DATETIMEOFFSET", "FLOAT", "NUMERIC"])
-        self.sources = {}
-        self.targets = {}
-        
-        self._read_sources()
-        self._read_targets()
-        
-    def _parse_dtype_pram(self, dtype: str, dtype_param: list[str]):
-        
-        if not dtype_param:
-            return {}
-            
-        dtype = dtype.upper()
-        
-        
+        self.dialect = dialect
+        self.sources: dict[str, TableSchema] = self._read(sources_file)
+        self.targets: dict[str, TableSchema] = self._read(targets_file)
 
-        if dtype in ("VARCHAR", "NVARCHAR", "CHAR", "NCHAR", "VARBINARY", "BINARY"):
-            return {"n": dtype_param[0]}
+    # ------------------------------------------------------------------
+    # Lookups (case-insensitive)
+    # ------------------------------------------------------------------
 
-        elif dtype in ("DECIMAL", "NUMERIC"):
-            return {
-                "p": dtype_param[0],
-                "s": dtype_param[1],
-            }
+    def source(self, name: str) -> TableSchema | None:
+        return self.sources.get(name.upper())
 
-        elif dtype in ("DATETIME2", "TIME", "DATETIMEOFFSET"):
-            return {"scale": dtype_param[0]}
+    def target(self, name: str) -> TableSchema | None:
+        return self.targets.get(name.upper())
 
-        elif dtype == "FLOAT":
-            return {"n": dtype_param[0]}
-
-        elif dtype in ("DATETIME",):
-            return {}
-
-        else:
-            return {}
-            
-    def _parse_constraints(self, constraints):
+    def sqlglot_schema(self) -> dict[str, dict[str, str]]:
+        """Source tables as a sqlglot schema mapping (lower-cased names)."""
         return {
-            constraint.kind.__class__.__name__: True
-            for constraint in constraints
+            table.table_name.lower(): {f.field_name.lower(): f.field_dtype for f in table.fields}
+            for table in self.sources.values()
         }
-            
-    def _parse_table(self, table_schema: str):
-        ast = parse_one(table_schema)
-        
-        if isinstance(ast, exp.Create):
-            table_name = ast.this.this.this.this
-            table_fields = []
-            
-            for col_exp in ast.this.expressions:
-                column_name = col_exp.this.this
-                dtype = col_exp.kind.this.value
-                dtype_params = [str(e.this) for e in col_exp.kind.expressions]
-                column_dtype_params = self._parse_dtype_pram(dtype, dtype_params)             
-                column_constraints = self._parse_constraints(col_exp.constraints)
-                table_fields.append(
-                    TableField(
-                        field_name=column_name,
-                        field_dtype=dtype,
-                        field_dtype_params=column_dtype_params,
-                        field_constraints=column_constraints
-                    )
-                )
-                
-            return table_name.upper(), TableSchema(
-                table_name=table_name.upper(),
-                fields=table_fields
-            )
-        else:
-            raise ValueError("Statement is not a \"Create Table\" statement")
-        
-        
-    def _read_sources(self):
-        with open(self.sources_file, "r", encoding="utf-8") as f:
-            schemas = f.read()
-        
-        sources_schemas = schemas.split(self.seperator)
-        
-        for source in sources_schemas:
-            table_name, table = self._parse_table(source)
-            if table_name not in self.sources:
-                self.sources[table_name] = table
-            
 
-            
-    def _read_targets(self):
-        with open(self.targets_file, "r", encoding="utf-8") as f:
-            schemas = f.read()
-        
-        targets_schemas = schemas.split(self.seperator)
-        
-        for target in targets_schemas:
-            table_name, table = self._parse_table(target)
-            if table_name not in self.targets:
-                self.targets[table_name] = table
+    # ------------------------------------------------------------------
+    # Parsing
+    # ------------------------------------------------------------------
 
+    def _read(self, path: str) -> dict[str, TableSchema]:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+        tables: dict[str, TableSchema] = {}
+        for chunk in text.split(self.seperator):
+            if not chunk.strip():
+                continue
+            for statement in parse(chunk, read=self.dialect):
+                if statement is None:
+                    continue
+                table = self._parse_table(statement, path)
+                key = table.table_name.upper()
+                if key in tables:
+                    raise ValueError(f"Table '{table.table_name}' is defined twice in {path}")
+                tables[key] = table
+        return tables
 
-        
-        
-        
-       
-    
-
-    
-    
+    @staticmethod
+    def _parse_table(statement: exp.Expression, path: str) -> TableSchema:
+        if not isinstance(statement, exp.Create) or statement.kind != "TABLE":
+            raise ValueError(f"{path}: only CREATE TABLE statements are allowed, got: {statement.sql()[:80]}")
+        schema = statement.this
+        if not isinstance(schema, exp.Schema):
+            raise ValueError(f"{path}: CREATE TABLE without a column list: {statement.sql()[:80]}")
+        table_name = schema.this.name
+        fields: list[TableField] = []
+        for col in schema.expressions:
+            if not isinstance(col, exp.ColumnDef):
+                continue  # table-level constraints
+            kind = col.args.get("kind")
+            if kind is None:
+                raise ValueError(f"{path}: column '{col.name}' of '{table_name}' has no datatype")
+            if isinstance(kind.this, exp.DataType.Type):
+                native = kind.this.name.lower()
+                if kind.this == exp.DataType.Type.USERDEFINED:
+                    native = kind.args.get("kind", "").lower()
+            else:
+                native = str(kind.this).lower()
+            params: list[int | None] = []
+            for p in kind.expressions:
+                try:
+                    params.append(int(p.this.name if isinstance(p.this, exp.Expression) else p.this))
+                except (TypeError, ValueError):
+                    params.append(None)  # MAX
+            not_null = any(isinstance(c.kind, (exp.NotNullColumnConstraint, exp.PrimaryKeyColumnConstraint))
+                           and not (isinstance(c.kind, exp.NotNullColumnConstraint) and c.kind.args.get("allow_null"))
+                           for c in col.constraints)
+            fields.append(TableField(
+                field_name=col.name,
+                field_dtype=_NATIVE_NAMES.get(native, native),
+                precision=params[0] if params else None,
+                scale=params[1] if len(params) > 1 else None,
+                nullable=not not_null,
+            ))
+            fields[-1].infa_type  # validate the type early
+        return TableSchema(table_name=table_name, fields=fields)
 
 
+# sqlglot normalises some type names; map them back to the native spelling.
+_NATIVE_NAMES = {
+    "double": "float",
+    "timestamp": "datetime2",
+    "smallint": "smallint",
+    "boolean": "bit",
+    "uuid": "uniqueidentifier",
+}

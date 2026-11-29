@@ -1,109 +1,91 @@
+"""Generate a PowerCenter mapping (XML) from a SELECT statement.
+
+The XML contains only the mapping.  Import it into a folder that already
+holds the source and target definitions it refers to.
+
+Example
+-------
+    python main.py query.sql --sources sources.sql --targets targets.sql \\
+        --target PROPERTY_ANALYTICS --mapping m_PROPERTY_ANALYTICS \\
+        --repository REP_DEV --folder MY_FOLDER --dbd DB_DLH --dialect tsql \\
+        -o m_PROPERTY_ANALYTICS.xml
+"""
+
+from __future__ import annotations
+
+import argparse
 import sys
-from sqlglot import parse_one, exp
-from dataclasses import dataclass
+
+from helper.registry import RegistryProvider
+from informatica.transformer import transform_plan
+from informatica.xmlwriter import MappingXmlWriter
+from logical.compiler import MappingCompiler
+from logical.errors import InvalidSqlError, UnsupportedSqlError
 
 
-
-@dataclass
-class SelectQuery:
-    table: str
-    columns: list[str]
-    where: str | None
-    distinct: bool
-    
-@dataclass
-class Mapping:
-    name: str
-    transformations: list
-    connections: list
-    
-@dataclass
-class Transformation:
-    name: str
-    type: str
-
-
-class QueryParser:
-
-    def parse(self, sql: str) -> SelectQuery:
-        
-        tree = parse_one(sql)
-
-        if not isinstance(tree, exp.Select):
-            raise ValueError("Only SELECT statements are supported")
-
-        table = self._parse_table(tree)
-        columns = self._parse_columns(tree)
-        where = self._parse_where(tree)
-        distinct = True if tree.args.get("distinct") else False
-
-        return SelectQuery(
-            table=table,
-            columns=columns,
-            where=where,
-            distinct=distinct
-        )
-
-    def _parse_table(self, tree: exp.Select) -> str:
-        from_clause = tree.args.get("from_")
-
-        if from_clause is None:
-            raise ValueError("Query must contain FROM")
-
-        table = from_clause.this
-
-        if not isinstance(table, exp.Table):
-            raise ValueError("Only tables are supported in FROM")
-
-        return table.name
-
-    def _parse_columns(self, tree: exp.Select) -> list[str]:
-        columns = []
-
-        for expression in tree.expressions:
-
-            if isinstance(expression, exp.Star):
-                raise ValueError("SELECT * is not accepted. Please follow best practices.")
-
-            elif isinstance(expression, exp.Column):
-                columns.append(expression.name)
-
-            else:
-                raise ValueError(f"Unsupported SELECT expression: \"{expression.sql()}\"")
-
-        return columns
-
-    def _parse_where(self, tree: exp.Select) -> str | None:
-        where = tree.args.get("where")
-
-        if where is None:
-            return None
-
-        return where.this.sql()
+def build_mapping_xml(sql: str, registry: RegistryProvider, target: str, mapping_name: str, *,
+                      dialect: str | None = None, dbd_name: str = "", repository: str = "REP_DEV",
+                      folder: str = "FOLDER", repository_database_type: str = "Oracle",
+                      source_ref_format: str | None = None, target_ref_format: str | None = None,
+                      shared_folder: str | None = None,
+                      writer_options: dict | None = None) -> tuple[str, list[str]]:
+    default_format = "Shortcut_to_{name}" if shared_folder else "{name}"
+    source_ref_format = source_ref_format or default_format
+    target_ref_format = target_ref_format or default_format
+    compiler = MappingCompiler(registry, dialect=dialect, dbd_name=dbd_name,
+                               source_ref_format=source_ref_format, target_ref_format=target_ref_format)
+    plan = compiler.compile(sql, target)
+    result = transform_plan(plan, mapping_name, description=f"Generated from SQL for target {target}")
+    writer = MappingXmlWriter(repository_name=repository, folder_name=folder,
+                              repository_database_type=repository_database_type, shared_folder=shared_folder,
+                              **(writer_options or {}))
+    return writer.write_to_string(result), result.warnings
 
 
-def read_query(input_file: str) -> str:
-    with open(input_file, "r", encoding="utf-8") as f:
-        query = f.read()
-    return query
-    
-    
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("query", help="file containing one SELECT statement")
+    parser.add_argument("--sources", required=True, help="CREATE TABLE scripts of the existing source definitions")
+    parser.add_argument("--targets", required=True, help="CREATE TABLE scripts of the existing target definitions")
+    parser.add_argument("--target", required=True, help="target table the query loads")
+    parser.add_argument("--mapping", help="mapping name (default: m_<TARGET>)")
+    parser.add_argument("-o", "--output", help="output XML file (default: <mapping>.xml)")
+    parser.add_argument("--dialect", help="SQL dialect of the query and DDL, e.g. tsql, oracle, postgres")
+    parser.add_argument("--dbd", required=True,
+                        help="DBD (source database) name the source definitions live under in the repository")
+    parser.add_argument("--repository", default="REP_DEV", help="repository name written in the XML")
+    parser.add_argument("--folder", default="FOLDER", help="folder name written in the XML")
+    parser.add_argument("--repository-db-type", default="Oracle", help="database type of the repository")
+    parser.add_argument("--shared-folder",
+                        help="shared folder holding the source/target definitions; the mapping then uses "
+                             "shortcuts to them (declared in the XML, named Shortcut_to_<name> by default)")
+    parser.add_argument("--source-ref-format",
+                        help="name the mapping uses for a source: '{name}' (default) or, with --shared-folder, "
+                             "'Shortcut_to_{name}' (default)")
+    parser.add_argument("--target-ref-format", help="name the mapping uses for a target (same defaults)")
+    args = parser.parse_args(argv)
+
+    mapping_name = args.mapping or f"m_{args.target.upper()}"
+    output = args.output or f"{mapping_name}.xml"
+    with open(args.query, "r", encoding="utf-8") as f:
+        sql = f.read()
+    try:
+        registry = RegistryProvider(args.sources, args.targets, dialect=args.dialect)
+        xml, warnings = build_mapping_xml(
+            sql, registry, args.target, mapping_name, dialect=args.dialect, dbd_name=args.dbd,
+            repository=args.repository, folder=args.folder, repository_database_type=args.repository_db_type,
+            source_ref_format=args.source_ref_format, target_ref_format=args.target_ref_format,
+            shared_folder=args.shared_folder)
+    except (InvalidSqlError, UnsupportedSqlError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    with open(output, "w", encoding="utf-8", newline="\n") as f:
+        f.write(xml)
+    for warning in warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    print(f"wrote {output}")
+    return 0
 
 
-if __name__ == '__main__':
-
-    args = sys.argv
-    if (len(args) < 2):
-        print("No input file was provided")
-        print(f"Usage: python {args[0]} <query.sql>")
-        exit(1)
-        
-        
-    query_text = read_query(args[1])
-    
-    parser = QueryParser()
-    
-    query = parser.parse(query_text)
-    
-    print(query)
-    
+if __name__ == "__main__":
+    sys.exit(main())

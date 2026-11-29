@@ -1,198 +1,149 @@
-from __future__ import annotations
+"""PowerCenter repository XML serializer (mapping only).
 
-"""PowerCenter repository XML serializer.
-
-The writer deliberately mirrors the element/attribute layout used by a
-PowerCenter export. Expressions and group-by markers, for example, belong on
-``TRANSFORMFIELD`` attributes rather than in a project-specific child tag.
+The document holds a single FOLDER with a single MAPPING.  Source and
+target instances refer by name to definitions (or shortcuts) that already
+exist in the folder the XML is imported into, so no SOURCE, TARGET or
+SHORTCUT element is written.  Element and attribute order follows a
+PowerCenter 10.5 export (REPOSITORY_VERSION 189.98).
 """
+
+from __future__ import annotations
 
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Optional
+from typing import Any
 from xml.dom import minidom
 
-from informatica.models import InstanceType
+from informatica.models import Instance, InstanceType, Mapping, Transformation, TransformField
+from informatica.transformer import TransformResult
 
-if TYPE_CHECKING:
-    from informatica.models import Connector, Instance, Source, SourceField, Target, Transformation, TransformField
-    from informatica.transformer import TransformResult
-    from helper.registry import RegistryProvider
+POWERMART_REPOSITORY_VERSION = "189.98"
+REPOSITORY_VERSION = "189"
 
 
 class MappingXmlWriter:
-    """Serialize the existing design model in PowerCenter export form."""
-
-    _TYPE_MAP = {
-        "CHAR": "string", "VARCHAR": "string", "VARCHAR2": "string", "TEXT": "string", "STRING": "string",
-        "NCHAR": "nstring", "NVARCHAR": "nstring", "NVARCHAR2": "nstring",
-        "DATE": "date/time", "DATETIME": "date/time", "DATETIME2": "date/time", "TIMESTAMP": "date/time", "TIME": "date/time",
-        "INT": "integer", "INTEGER": "integer", "SMALLINT": "integer", "TINYINT": "integer", "BIGINT": "decimal",
-        "DECIMAL": "decimal", "NUMERIC": "decimal", "NUMBER": "decimal", "FLOAT": "decimal", "DOUBLE": "decimal", "REAL": "decimal",
-        "BINARY": "binary", "VARBINARY": "binary",
-    }
-
-    _TRANSFORMATION_DEFAULTS = {
-        "Source Qualifier": {"Sql Query": "", "User Defined Join": "", "Source Filter": "", "Number Of Sorted Ports": "0", "Tracing Level": "Normal", "Select Distinct": "NO", "Is Partitionable": "NO", "Pre SQL": "", "Post SQL": "", "Output is deterministic": "NO", "Output is repeatable": "Never"},
-        "Joiner": {"Case Sensitive String Comparison": "YES", "Cache Directory": "$PMCacheDir", "Join Condition": "", "Join Type": "Normal Join", "Null ordering in master": "Null Is Highest Value", "Null ordering in detail": "Null Is Highest Value", "Tracing Level": "Normal", "Joiner Data Cache Size": "Auto", "Joiner Index Cache Size": "Auto", "Sorted Input": "NO", "Master Sort Order": "Auto", "Transformation Scope": "All Input"},
-        "Filter": {"Filter Condition": "", "Tracing Level": "Normal"},
-        "Aggregator": {"Cache Directory": "$PMCacheDir", "Tracing Level": "Normal", "Sorted Input": "NO", "Aggregator Data Cache Size": "Auto", "Aggregator Index Cache Size": "Auto", "Transformation Scope": "All Input"},
-        "Expression": {"Tracing Level": "Normal"},
-    }
-
-    def __init__(self, registry: RegistryProvider, repository_name: str = "REP_DEV", sources_folder_name: str = "FOL_SOURCES", mapping_folder_name: Optional[str] = None, dbd_name: str = "FlatFile") -> None:
-        self.registry = registry
+    def __init__(self, repository_name: str = "REP_DEV", folder_name: str = "FOLDER",
+                 repository_database_type: str = "Oracle", folder_owner: str = "Administrator",
+                 creation_date: datetime | None = None, folder_uuid: str | None = None,
+                 shared_folder: str | None = None) -> None:
+        # shared_folder: when the definitions live in a shared folder, the
+        # mapping reaches them through shortcuts.  The XML then declares those
+        # shortcuts (pointers to the existing definitions, never the
+        # definitions themselves) so the import can resolve them.
+        self.shared_folder = shared_folder
         self.repository_name = repository_name
-        self.sources_folder_name = sources_folder_name
-        self.mapping_folder_name = mapping_folder_name or sources_folder_name
-        self.dbd_name = dbd_name
+        self.folder_name = folder_name
+        self.repository_database_type = repository_database_type
+        self.folder_owner = folder_owner
+        self.creation_date = creation_date
+        self.folder_uuid = folder_uuid
 
     def write_to_string(self, result: TransformResult) -> str:
-        root = ET.Element("POWERMART", {"CREATION_DATE": datetime.now().strftime("%m/%d/%Y %H:%M:%S"), "REPOSITORY_VERSION": "189.98"})
-        repository = ET.SubElement(root, "REPOSITORY", {"NAME": self.repository_name, "VERSION": "189", "CODEPAGE": "UTF-8", "DATABASETYPE": "Oracle"})
-        sources_folder = self._folder(repository, self.sources_folder_name, shared="SHARED")
-        mapping_folder = sources_folder if self.mapping_folder_name == self.sources_folder_name else self._folder(repository, self.mapping_folder_name)
-        # Keep a generated artifact self-contained.  A shortcut works only
-        # when its referenced object already exists in the target repository;
-        # this XML is intended to import both definitions and mapping together.
-        definition_folder = mapping_folder
-        self._uses_shortcuts = False
-        for source in result.sources:
-            self._source(definition_folder, source)
-        for target in result.targets:
-            self._target(definition_folder, target)
-
-        mapping = result.mapping
-        mapping_elem = ET.SubElement(mapping_folder, "MAPPING", self._attrs(NAME=mapping.name, DESCRIPTION=mapping.description or "Generated by InformaticaTransformer", ISVALID=mapping.is_valid or "YES", OBJECTVERSION=mapping.object_version or "1", VERSIONNUMBER=mapping.version_number or "1"))
-        for transformation in mapping.transformations:
-            self._transformation(mapping_elem, transformation)
-        for instance in mapping.instances:
-            self._instance(mapping_elem, instance)
-        for connector in mapping.connectors:
-            self._connector(mapping_elem, connector, mapping.instances)
-        for variable in mapping.variables:
-            ET.SubElement(mapping_elem, "MAPPINGVARIABLE", self._attrs(NAME=variable.name, DATATYPE=self._datatype(variable.datatype), PRECISION=variable.precision, SCALE=variable.scale or "0", DEFAULTVALUE=variable.default_value or "", DESCRIPTION=variable.description or "", USERDEFINED=variable.user_defined or "NO", ISPARAM=variable.is_parameter or "NO", ISEXPRESSIONVARIABLE="NO"))
-        for order in mapping.target_load_order:
-            ET.SubElement(mapping_elem, "TARGETLOADORDER", self._attrs(TARGETINSTANCE=order.target_instance, ORDER=order.order or "1"))
-        if self._uses_shortcuts:
-            for source in result.sources:
-                self._shortcut(mapping_folder, source.name, "SOURCE", source.dbd_name or self.dbd_name)
-            for target in result.targets:
-                self._shortcut(mapping_folder, target.name, "TARGET")
-
-        pretty = minidom.parseString(ET.tostring(root, encoding="utf-8")).toprettyxml(indent="  ", encoding="UTF-8").decode("utf-8")
-        lines = pretty.splitlines(True)
+        created = (self.creation_date or datetime.now()).strftime("%m/%d/%Y %H:%M:%S")
+        root = ET.Element("POWERMART", {"CREATION_DATE": created, "REPOSITORY_VERSION": POWERMART_REPOSITORY_VERSION})
+        repository = ET.SubElement(root, "REPOSITORY", {"NAME": self.repository_name, "VERSION": REPOSITORY_VERSION,
+                                                       "CODEPAGE": "UTF-8",
+                                                       "DATABASETYPE": self.repository_database_type})
+        folder = ET.SubElement(repository, "FOLDER", {
+            "NAME": self.folder_name, "GROUP": "", "OWNER": self.folder_owner, "SHARED": "NOTSHARED",
+            "DESCRIPTION": "", "PERMISSIONS": "rwx---r--", "UUID": self.folder_uuid or str(uuid.uuid4())})
+        self._mapping(folder, result.mapping)
+        if self.shared_folder:
+            for ref in result.references:
+                self._shortcut(folder, ref)
+        pretty = minidom.parseString(ET.tostring(root, encoding="utf-8")).toprettyxml(indent="    ", encoding="UTF-8")
+        lines = pretty.decode("utf-8").splitlines(True)
         return lines[0] + '<!DOCTYPE POWERMART SYSTEM "powrmart.dtd">\n' + "".join(lines[1:])
 
     def write_to_file(self, result: TransformResult, filepath: str) -> None:
-        with open(filepath, "w", encoding="utf-8") as file:
+        with open(filepath, "w", encoding="utf-8", newline="\n") as file:
             file.write(self.write_to_string(result))
+
+    # ------------------------------------------------------------------
 
     @staticmethod
     def _attrs(**values: Any) -> dict[str, str]:
-        """Drop missing optionals; ElementTree performs escaping exactly once."""
+        """Keep the given order, drop unset optionals; ElementTree escapes."""
         return {key: str(value) for key, value in values.items() if value is not None}
 
-    def _folder(self, parent: ET.Element, name: str, shared: str = "NOTSHARED") -> ET.Element:
-        return ET.SubElement(parent, "FOLDER", self._attrs(NAME=name, GROUP="", OWNER="Administrator", SHARED=shared, DESCRIPTION="", PERMISSIONS="rwx---r--", UUID=str(uuid.uuid4())))
+    def _mapping(self, parent: ET.Element, mapping: Mapping) -> None:
+        elem = ET.SubElement(parent, "MAPPING", self._attrs(
+            DESCRIPTION=mapping.description or "", ISVALID=mapping.is_valid or "YES", NAME=mapping.name,
+            OBJECTVERSION=mapping.object_version or "1", VERSIONNUMBER=mapping.version_number or "1"))
+        for transformation in mapping.transformations:
+            self._transformation(elem, transformation)
+        for instance in mapping.instances:
+            self._instance(elem, instance)
+        for c in mapping.connectors:
+            ET.SubElement(elem, "CONNECTOR", self._attrs(
+                FROMFIELD=c.from_field, FROMINSTANCE=c.from_instance, FROMINSTANCETYPE=c.from_instance_type,
+                TOFIELD=c.to_field, TOINSTANCE=c.to_instance, TOINSTANCETYPE=c.to_instance_type))
+        for order in mapping.target_load_order:
+            ET.SubElement(elem, "TARGETLOADORDER", self._attrs(ORDER=order.order or "1",
+                                                               TARGETINSTANCE=order.target_instance))
+        for v in mapping.variables:
+            ET.SubElement(elem, "MAPPINGVARIABLE", self._attrs(
+                DATATYPE=v.datatype, DEFAULTVALUE=v.default_value or "", DESCRIPTION=v.description or "",
+                ISEXPRESSIONVARIABLE="NO", ISPARAM=v.is_parameter or "NO", NAME=v.name, PRECISION=v.precision,
+                SCALE=v.scale or "0", USERDEFINED=v.user_defined or "YES"))
+        ET.SubElement(elem, "ERPINFO")
 
-    def _datatype(self, datatype: str | None) -> str:
-        return self._TYPE_MAP.get((datatype or "string").upper(), (datatype or "string").lower())
+    def _shortcut(self, parent: ET.Element, ref) -> None:
+        if ref.ref_name == ref.object_name:
+            raise ValueError(f"Shortcut to {ref.object_name} needs a different name; use a reference format "
+                             "such as 'Shortcut_to_{name}'")
+        is_source = ref.object_type == "SOURCE"
+        ET.SubElement(parent, "SHORTCUT", self._attrs(
+            COMMENTS="", DBDNAME=(ref.dbd_name or "") if is_source else None, FOLDERNAME=self.shared_folder,
+            NAME=ref.ref_name, OBJECTSUBTYPE="Source Definition" if is_source else "Target Definition",
+            OBJECTTYPE=ref.object_type, REFERENCEDDBD=(ref.dbd_name or "") if is_source else None,
+            REFERENCETYPE="LOCAL", REFOBJECTNAME=ref.object_name, REPOSITORYNAME=self.repository_name,
+            VERSIONNUMBER="1"))
 
-    def _field_size(self, field: Any) -> tuple[str, str]:
-        raw_datatype = (getattr(field, "datatype", None) or "").upper()
-        datatype = self._datatype(raw_datatype)
-        default_precision = {"date/time": "29", "integer": "10"}.get(datatype, "255")
-        if raw_datatype == "BIGINT":
-            default_precision = "19"
-        elif raw_datatype in {"FLOAT", "DOUBLE", "REAL"}:
-            default_precision = "15"
-        elif raw_datatype in {"DECIMAL", "NUMERIC", "NUMBER"}:
-            default_precision = "28"
-        precision = str(getattr(field, "precision", None) or default_precision)
-        scale = str(getattr(field, "scale", None) or ("9" if datatype == "date/time" else "0"))
-        return precision, scale
-
-    def _source(self, parent: ET.Element, source: Source) -> None:
-        elem = ET.SubElement(parent, "SOURCE", self._attrs(BUSINESSNAME=source.business_name or "", DATABASETYPE=source.database_type or "Oracle", DBDNAME=source.dbd_name or self.dbd_name, DESCRIPTION=source.description or "", NAME=source.name, OBJECTVERSION=source.object_version or "1", OWNERNAME=source.owner_name or "", VERSIONNUMBER=source.version_number or "1"))
-        for number, field in enumerate(source.fields, 1):
-            self._source_field(elem, field, number)
-        self._table_attributes(elem, source.table_attributes)
-
-    def _source_field(self, parent: ET.Element, field: SourceField, number: int) -> None:
-        precision, scale = self._field_size(field)
-        length = str(field.length or ("0" if self._datatype(field.datatype) in {"string", "nstring"} else precision))
-        ET.SubElement(parent, "SOURCEFIELD", self._attrs(BUSINESSNAME=field.business_name or "", DATATYPE=self._datatype(field.datatype), DESCRIPTION=field.description or "", FIELDNUMBER=field.field_number or str(number), FIELDPROPERTY="0", FIELDTYPE=field.field_type or "ELEMITEM", HIDDEN=field.hidden or "NO", KEYTYPE=field.key_type or "NOT A KEY", LENGTH=length, LEVEL=field.level or "0", NAME=field.name, NULLABLE=field.nullable or "NULL", OCCURS=field.occurs or "0", OFFSET=field.offset or "0", PHYSICALLENGTH=field.physical_length or precision, PHYSICALOFFSET=field.physical_offset or "0", PICTURETEXT=field.picture_text or "", PRECISION=precision, SCALE=scale, USAGE_FLAGS=field.usage_flags or ""))
-
-    def _target(self, parent: ET.Element, target: Target) -> None:
-        elem = ET.SubElement(parent, "TARGET", self._attrs(BUSINESSNAME=target.business_name or "", CONSTRAINT=target.constraint or "", DATABASETYPE=target.database_type or "Oracle", DESCRIPTION=target.description or "", NAME=target.name, OBJECTVERSION=target.object_version or "1", TABLEOPTIONS=target.table_options or "", VERSIONNUMBER=target.version_number or "1"))
-        for number, field in enumerate(target.fields, 1):
-            precision, scale = self._field_size(field)
-            ET.SubElement(elem, "TARGETFIELD", self._attrs(BUSINESSNAME=field.business_name or "", DATATYPE=self._datatype(field.datatype), DESCRIPTION=field.description or "", FIELDNUMBER=field.field_number or str(number), KEYTYPE=field.key_type or "NOT A KEY", NAME=field.name, NULLABLE=field.nullable or "NULL", PICTURETEXT=field.picture_text or "", PRECISION=precision, SCALE=scale))
-        self._table_attributes(elem, target.table_attributes)
-
-    def _shortcut(self, parent: ET.Element, object_name: str, object_type: str, dbd_name: str | None = None) -> None:
-        """Expose a shared-folder source/target definition to the mapping folder."""
-        name = self._shortcut_name(object_name)
-        attrs = self._attrs(COMMENTS="", FOLDERNAME=self.sources_folder_name, NAME=name,
-            OBJECTSUBTYPE="Source Definition" if object_type == "SOURCE" else "Target Definition",
-            OBJECTTYPE=object_type, REFERENCETYPE="LOCAL", REFOBJECTNAME=object_name,
-            REPOSITORYNAME=self.repository_name, VERSIONNUMBER="1")
-        if dbd_name:
-            attrs.update({"DBDNAME": dbd_name, "REFERENCEDDBD": dbd_name})
-        ET.SubElement(parent, "SHORTCUT", attrs)
-
-    @staticmethod
-    def _shortcut_name(object_name: str) -> str:
-        return f"Shortcut_to_{object_name}"
-
-    def _transformation(self, parent: ET.Element, transformation: Transformation) -> None:
-        elem = ET.SubElement(parent, "TRANSFORMATION", self._attrs(DESCRIPTION=transformation.description or "", NAME=transformation.name, OBJECTVERSION=transformation.object_version or "1", REUSABLE=transformation.reusable or "NO", TYPE=transformation.type, VERSIONNUMBER=transformation.version_number or "1"))
-        for field in transformation.fields:
-            self._transform_field(elem, field)
-        defaults = dict(self._TRANSFORMATION_DEFAULTS.get(transformation.type, {}))
-        defaults.update({attribute.name: attribute.value for attribute in transformation.table_attributes})
-        self._table_attributes(elem, defaults.items())
-
-    def _transform_field(self, parent: ET.Element, field: TransformField) -> None:
-        precision, scale = self._field_size(field)
-        expression, expression_type = field.expression, field.expression_type
-        if any(attribute.name.upper() == "GROUP BY" and attribute.value.upper() == "YES" for attribute in field.attributes):
-            expression, expression_type = field.name, "GROUPBY"
-        ET.SubElement(parent, "TRANSFORMFIELD", self._attrs(DATATYPE=self._datatype(field.datatype), DEFAULTVALUE=field.default_value or "", DESCRIPTION=field.description or "", EXPRESSION=expression, EXPRESSIONTYPE=expression_type, GROUP=field.group, NAME=field.name, OUTPUTGROUP=field.output_group, PICTURETEXT=field.picture_text or "", PORTTYPE=field.port_type, PRECISION=precision, SCALE=scale))
+    def _transformation(self, parent: ET.Element, t: Transformation) -> None:
+        elem = ET.SubElement(parent, "TRANSFORMATION", self._attrs(
+            COMPONENTVERSION="1000000" if t.template_id else None, DESCRIPTION=t.description or "", NAME=t.name,
+            OBJECTVERSION=t.object_version or "1", REUSABLE=t.reusable or "NO", TEMPLATEID=t.template_id,
+            TEMPLATENAME=t.template_name, TYPE=t.type, VERSIONNUMBER=t.version_number or "1"))
+        for g in t.groups:
+            ET.SubElement(elem, "GROUP", self._attrs(DESCRIPTION=g.description or "", NAME=g.name, ORDER=g.order,
+                                                    TYPE=g.type))
+        for f in t.fields:
+            self._field(elem, f)
+        for a in t.table_attributes:
+            ET.SubElement(elem, "TABLEATTRIBUTE", {"NAME": a.name, "VALUE": a.value})
+        for p in t.init_properties:
+            ET.SubElement(elem, "INITPROP", self._attrs(DESCRIPTION=p.description or "", NAME=p.name,
+                                                       USERDEFINED=p.user_defined or "NO", VALUE=p.value))
+        for d in t.field_dependencies:
+            ET.SubElement(elem, "FIELDDEPENDENCY", {"INPUTFIELD": d.input_field, "OUTPUTFIELD": d.output_field})
 
     @staticmethod
-    def _table_attributes(parent: ET.Element, attributes: Any) -> None:
-        for attribute in attributes:
-            name, value = attribute if isinstance(attribute, tuple) else (attribute.name, attribute.value)
-            ET.SubElement(parent, "TABLEATTRIBUTE", {"NAME": str(name), "VALUE": str(value)})
+    def _field(parent: ET.Element, f: TransformField) -> None:
+        attrs = {"DATATYPE": f.datatype, "DEFAULTVALUE": f.default_value or "", "DESCRIPTION": f.description or ""}
+        if f.expression is not None:
+            attrs["EXPRESSION"] = f.expression
+            attrs["EXPRESSIONTYPE"] = f.expression_type or "GENERAL"
+        if f.group is not None:
+            attrs["GROUP"] = f.group
+        if f.is_sort_key is not None:
+            attrs["ISSORTKEY"] = f.is_sort_key
+        attrs["NAME"] = f.name
+        if f.output_group is not None:
+            attrs["OUTPUTGROUP"] = f.output_group
+        attrs.update({"PICTURETEXT": f.picture_text or "", "PORTTYPE": f.port_type, "PRECISION": f.precision,
+                      "SCALE": f.scale or "0"})
+        if f.sort_direction is not None:
+            attrs["SORTDIRECTION"] = f.sort_direction
+        ET.SubElement(parent, "TRANSFORMFIELD", attrs)
 
-    def _instance(self, parent: ET.Element, instance: Instance) -> None:
-        instance_type = instance.type or InstanceType.TRANSFORMATION.value
-        trans_type = instance.transformation_type or self._object_type(instance_type)
-        transformation_name = instance.transformation_name
-        if self._uses_shortcuts and instance_type in {InstanceType.SOURCE.value, InstanceType.TARGET.value}:
-            transformation_name = self._shortcut_name(transformation_name)
-        elem = ET.SubElement(parent, "INSTANCE", self._attrs(DBDNAME=instance.dbd_name or (self.dbd_name if instance_type == InstanceType.SOURCE.value else None), DESCRIPTION=instance.description or "", NAME=instance.name, REUSABLE=instance.reusable or "NO", TRANSFORMATION_NAME=transformation_name, TRANSFORMATION_TYPE=trans_type, TYPE=instance_type))
-        self._table_attributes(elem, instance.table_attributes)
-        for associated in instance.associated_source_instances:
-            ET.SubElement(elem, "ASSOCIATED_SOURCE_INSTANCE", {"NAME": associated.name})
-
-    @staticmethod
-    def _object_type(instance_type: str) -> str:
-        return {"SOURCE": "Source Definition", "TARGET": "Target Definition"}.get(instance_type, "Transformation")
-
-    def _connector(self, parent: ET.Element, connector: Connector, instances: list[Instance]) -> None:
-        by_name = {instance.name: instance for instance in instances}
-        source, target = by_name.get(connector.from_instance), by_name.get(connector.to_instance)
-        ET.SubElement(parent, "CONNECTOR", self._attrs(FROMFIELD=connector.from_field, FROMINSTANCE=connector.from_instance, FROMINSTANCETYPE=self._connector_type(source, connector.from_instance_type), TOFIELD=connector.to_field, TOINSTANCE=connector.to_instance, TOINSTANCETYPE=self._connector_type(target, connector.to_instance_type)))
-
-    def _connector_type(self, instance: Instance | None, fallback: str) -> str:
-        if instance is None:
-            return self._object_type(fallback)
-        if instance.type == InstanceType.SOURCE.value:
-            return "Source Definition"
-        if instance.type == InstanceType.TARGET.value:
-            return "Target Definition"
-        return instance.transformation_type or "Transformation"
+    def _instance(self, parent: ET.Element, i: Instance) -> None:
+        is_source = i.type == InstanceType.SOURCE.value
+        is_target = i.type == InstanceType.TARGET.value
+        elem = ET.SubElement(parent, "INSTANCE", self._attrs(
+            DBDNAME=(i.dbd_name or "") if is_source else None, DESCRIPTION=i.description or "", NAME=i.name,
+            REUSABLE=None if (is_source or is_target) else (i.reusable or "NO"),
+            TRANSFORMATION_NAME=i.transformation_name, TRANSFORMATION_TYPE=i.transformation_type, TYPE=i.type))
+        for a in i.associated_source_instances:
+            ET.SubElement(elem, "ASSOCIATED_SOURCE_INSTANCE", {"NAME": a.name})
