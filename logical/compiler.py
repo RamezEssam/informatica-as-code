@@ -22,7 +22,11 @@ Pipeline
                        first when they are not plain columns)
    WHERE / HAVING      Filter
    GROUP BY / aggs     Aggregator
-   window functions    Sorter + Expression with variable ports
+   AGG(DISTINCT x)     one sorted pipeline split into branches joined back
+                       by sorted-input Joiners on NULL-safe group keys
+   window functions    Sorter + Expression with variable ports; aggregates
+                       over a whole partition or peer group: sorted
+                       Aggregator keyed by a row counter, joined back
    SELECT list         Expression
    DISTINCT            Source Qualifier "Select Distinct" or Aggregator
    ORDER BY            Sorter
@@ -164,6 +168,26 @@ def _datatype_for(t: InfaType) -> exp.DataType:
     if t.is_temporal:
         return exp.DataType.build("TIMESTAMP")
     raise UnsupportedSqlError(f"Cannot convert to {t.datatype}")
+
+
+class _VariableBuilder:
+    """Appends LOCAL VARIABLE ports to an Expression.  PowerCenter evaluates
+    variable ports top to bottom, so a port referring to one appended later
+    reads that port's value from the previous row."""
+
+    def __init__(self, node: PlanNode, taken: set[str]):
+        self.node, self.taken = node, taken
+
+    def __call__(self, base: str, typ: InfaType, expression: str | Callable[[str], str]) -> str:
+        """Add a variable; `expression` may be a function of the port's own name."""
+        name = unique_port_name(f"v_{base}", self.taken)
+        port = Port(name, typ, P.VARIABLE, expression="")
+        self.node.ports.append(port)
+        port.expression = expression(name) if callable(expression) else expression
+        return name
+
+    def set(self, name: str, expression: str) -> None:
+        self.node.port(name).expression = expression
 
 
 # Databases where NULL sorts before any value in ascending order.
@@ -1047,55 +1071,197 @@ class MappingCompiler:
     # Window functions
     # ------------------------------------------------------------------
 
-    def _window(self, stream: Stream, windows: list[exp.Window], label: str) -> Stream:
-        specs: dict[tuple, dict] = {}
-        for w in windows:
-            func = w.this
-            name = type(func).__name__.upper() if not isinstance(func, exp.Anonymous) else str(func.this).upper()
-            name = {"ROWNUMBER": "ROW_NUMBER", "DENSERANK": "DENSE_RANK"}.get(name, name)
-            if name not in ("ROW_NUMBER", "RANK", "DENSE_RANK", "LAG", "LEAD"):
-                raise UnsupportedSqlError(
-                    f"Window function {name} is not supported (supported: ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD)")
+    _RANKING_FUNCTIONS = ("ROW_NUMBER", "RANK", "DENSE_RANK", "LAG", "LEAD")
+    _MAX_PRECEDING_ROWS = 100
+
+    def _classify_window(self, w: exp.Window) -> tuple[str, str, int]:
+        """(function name, frame, rows back).  Frames:
+
+        rank     ROW_NUMBER / RANK / DENSE_RANK / LAG / LEAD
+        whole    aggregate over the whole partition (no ORDER BY, or UNBOUNDED .. UNBOUNDED)
+        range    running aggregate, peers (ties in ORDER BY) share a value - SQL's default frame
+        rows     running aggregate, row by row (ROWS UNBOUNDED PRECEDING)
+        bounded  aggregate over the current row and the n rows before it (ROWS n PRECEDING)
+        """
+        func = w.this
+        name = type(func).__name__.upper() if not isinstance(func, exp.Anonymous) else str(func.this).upper()
+        name = {"ROWNUMBER": "ROW_NUMBER", "DENSERANK": "DENSE_RANK"}.get(name, name)
+        if name in self._RANKING_FUNCTIONS:
             if isinstance(func, (exp.Lag, exp.Lead)):
                 offset = func.args.get("offset")
                 if offset is not None and not (isinstance(offset, exp.Literal) and offset.this == "1"):
                     raise UnsupportedSqlError(f"{name} is only supported with an offset of 1: {w.sql()}")
+            return name, "rank", 0
+        inner = func.this if isinstance(func, exp.Filter) else func
+        if not isinstance(inner, exp.AggFunc) or isinstance(inner, exp.WithinGroup):
+            raise UnsupportedSqlError(f"Window function {name} is not supported (supported: ROW_NUMBER, RANK, "
+                                      "DENSE_RANK, LAG, LEAD and aggregate functions)")
+        if isinstance(inner.this, exp.Distinct):
+            raise UnsupportedSqlError(f"DISTINCT inside a window aggregate is not supported: {w.sql()}")
+        name = type(inner).__name__.upper()
+
+        has_order = bool(w.args.get("order"))
+        frame, back = ("range" if has_order else "whole"), 0
+        spec = w.args.get("spec")
+        if spec is not None:
+            def bound(value) -> str:
+                if isinstance(value, exp.Expression) and not isinstance(value, exp.Literal):
+                    return value.name.upper()
+                return value.upper() if isinstance(value, str) else ""
+
+            kind = str(spec.args.get("kind") or "").upper()
+            start, start_side = spec.args.get("start"), str(spec.args.get("start_side") or "").upper()
+            end, end_side = spec.args.get("end"), str(spec.args.get("end_side") or "").upper()
+            start_bound = bound(start)
+            end_bound = bound(end) if end is not None else "CURRENT ROW"
+            if start_bound == "UNBOUNDED" and start_side == "PRECEDING" and end_bound == "UNBOUNDED" \
+                    and end_side == "FOLLOWING":
+                frame = "whole"
+            elif start_bound == "UNBOUNDED" and start_side == "PRECEDING" and end_bound == "CURRENT ROW":
+                frame = "rows" if kind == "ROWS" else ("range" if has_order else "whole")
+            elif kind == "ROWS" and end_bound == "CURRENT ROW" and (
+                    start_bound == "CURRENT ROW" or (isinstance(start, exp.Literal) and start_side == "PRECEDING"
+                                                     and start.this.isdigit())):
+                frame, back = "bounded", (0 if start_bound == "CURRENT ROW" else int(start.this))
+                if back > self._MAX_PRECEDING_ROWS:
+                    raise UnsupportedSqlError(
+                        f"ROWS {back} PRECEDING is larger than the supported {self._MAX_PRECEDING_ROWS} rows")
+            else:
+                raise UnsupportedSqlError(
+                    "Supported window frames: UNBOUNDED PRECEDING to CURRENT ROW or UNBOUNDED FOLLOWING, and "
+                    f"ROWS n PRECEDING to CURRENT ROW; not {spec.sql()}")
+
+        if frame != "whole":
+            if isinstance(func, exp.Filter):
+                raise UnsupportedSqlError(f"FILTER is only supported on whole-partition window aggregates: {w.sql()}")
+            if not isinstance(inner, (exp.Sum, exp.Count, exp.Avg, exp.Min, exp.Max)):
+                raise UnsupportedSqlError(f"{name} is only supported over a whole partition: {w.sql()}")
+            if frame == "bounded" and isinstance(inner, (exp.Min, exp.Max)):
+                raise UnsupportedSqlError(f"{name} over a ROWS n PRECEDING frame is not supported: {w.sql()}")
+        return name, frame, back
+
+    def _window(self, stream: Stream, windows: list[exp.Window], label: str) -> Stream:
+        specs: dict[tuple, dict] = {}
+        for w in windows:
+            name, frame, back = self._classify_window(w)
             partition = list(w.args.get("partition_by") or [])
             ordered = list(w.args["order"].expressions) if w.args.get("order") else []
             reverse = name == "LEAD"
             order = [(o.this, bool(o.args.get("desc")) ^ reverse, o.args.get("nulls_first")) for o in ordered]
             key = (tuple(p.sql() for p in partition), tuple((o.sql(), d) for o, d, _ in order))
-            specs.setdefault(key, {"partition": partition, "order": order, "funcs": []})["funcs"].append((w, name))
+            specs.setdefault(key, {"partition": partition, "order": order, "funcs": []})["funcs"].append(
+                (w, name, frame, back))
 
         for spec in specs.values():
-            partition, order = spec["partition"], spec["order"]
-            lag_args = [w.this.this for w, n in spec["funcs"] if n in ("LAG", "LEAD")]
-            stream, ports = self._ensure_ports(stream, partition + [o for o, _, _ in order] + lag_args,
-                                               f"EXP_{label}_WINDOW_KEYS", "WINDOW_KEY")
+            partition, order, funcs = spec["partition"], spec["order"], spec["funcs"]
+            # ports for the values LAG/LEAD and the row-by-row aggregates read
+            valued = [f for f in funcs if f[2] in ("rank", "rows", "range", "bounded") and f[1] not in
+                      ("ROW_NUMBER", "RANK", "DENSE_RANK") and not self._counts_rows(f[0])]
+            stream, ports = self._ensure_ports(
+                stream, partition + [o for o, _, _ in order] + [f[0].this.this for f in valued],
+                f"EXP_{label}_WINDOW_KEYS", "WINDOW_KEY")
             part_ports = ports[:len(partition)]
             order_ports = ports[len(partition):len(partition) + len(order)]
-            lag_ports = ports[len(partition) + len(order):]
+            value_ports = {id(f[0]): p for f, p in zip(valued, ports[len(partition) + len(order):])}
             sort_keys = [(p, False, None) for p in part_ports] + \
                         [(p, desc, nf) for p, (_, desc, nf) in zip(order_ports, order)]
             if sort_keys:
                 stream = self._sorter(stream, sort_keys, f"SRT_{label}_WINDOW")
-            stream = self._window_expression(stream, part_ports, order_ports, spec["funcs"], lag_ports, label)
+            stream, sequences = self._window_expression(stream, part_ports, order_ports, funcs, value_ports, label)
+            whole = [f for f in funcs if f[2] == "whole"]
+            if whole:
+                stream = self._window_whole(stream, whole, sequences["partition"], label)
+            ranged = [f for f in funcs if f[2] == "range"]
+            if ranged:
+                stream = self._window_range(stream, ranged, sequences["partition"], sequences["peer"],
+                                            value_ports, label)
         return stream
 
+    @staticmethod
+    def _counts_rows(w: exp.Window) -> bool:
+        """COUNT(*) OVER (...): no value to read."""
+        return isinstance(w.this, exp.Count) and (w.this.this is None or isinstance(w.this.this, exp.Star))
+
+    def _rewrite_window_function(self, func: exp.Expression, stream: Stream) -> exp.Expression:
+        """Rewrite the arguments of a window aggregate (the call itself is not
+        an aggregate of the enclosing query, so `_rewrite` must not see it)."""
+        copy = func.copy()
+        if isinstance(copy, exp.Filter):    # AGG(x) FILTER (WHERE ...)
+            copy.set("this", self._rewrite_window_function(copy.this, stream))
+            copy.set("expression", self._rewrite(copy.expression, stream))
+            return copy
+        for key, value in list(copy.args.items()):
+            if isinstance(value, exp.Expression):
+                copy.set(key, self._rewrite(value, stream))   # SUM(SUM(x)) OVER: the inner SUM is a port
+        return copy
+
+    def _window_value_types(self, node: PlanNode, func: exp.AggFunc, value_port: str | None) -> dict[str, InfaType]:
+        translator = self._translator(node, allow_aggregates=True)
+        value = _port_ref(value_port) if value_port else None
+        value_type = node.port(value_port).type if value_port else dt.BIGINT
+        return {
+            "value": value_type,
+            "sum": translator.type_of(exp.Sum(this=value)) if value is not None else dt.BIGINT,
+            "avg": translator.type_of(exp.Avg(this=value)) if value is not None else dt.DOUBLE,
+        }
+
+    @staticmethod
+    def _running_function(var, new: str, func: exp.AggFunc, partials: dict[str, str],
+                          types: dict[str, InfaType]) -> tuple[str, InfaType]:
+        """Variable ports accumulating `func` across rows (reset when `new` = 1).
+
+        `partials` are the per-row (or per-peer-group) contributions: "sum"
+        (NULL when there is no value), "count" (non-NULL values), "rows",
+        "min" and "max".  `var(base, type, build)` adds a variable port whose
+        expression `build(own_name)` may refer to its own previous value.
+        Returns the output expression and its type.
+        """
+        def nz(text: str) -> str:
+            return f"IIF(ISNULL({text}), 0, {text})"
+
+        if isinstance(func, exp.Count) and (func.this is None or isinstance(func.this, exp.Star)):
+            rows = var("RUN_ROWS", dt.BIGINT, lambda me: f"IIF({new} = 1, {partials['rows']}, {me} + {partials['rows']})")
+            return rows, dt.BIGINT
+        if isinstance(func, (exp.Min, exp.Max)):
+            # A flag remembers whether any non-NULL value was seen in the partition.
+            # The best-value port comes first so it reads the flag's previous-row value.
+            op, part = ("<", "min") if isinstance(func, exp.Min) else (">", "max")
+            value = partials[part]
+            best = var(f"RUN_{part.upper()}", types["value"], "")
+            seen = var(f"RUN_{part.upper()}_SEEN", dt.INTEGER, lambda me: (
+                f"IIF({new} = 1, IIF(ISNULL({value}), 0, 1), IIF(ISNULL({value}), {me}, 1))"))
+            var.set(best, f"IIF(ISNULL({value}), {best}, IIF({new} = 1 OR {seen} = 0, {value}, "
+                          f"IIF({value} {op} {best}, {value}, {best})))")
+            return f"IIF({seen} = 0, NULL, {best})", types["value"]
+        count = var("RUN_COUNT", dt.BIGINT,
+                    lambda me: f"IIF({new} = 1, {partials['count']}, {me} + {partials['count']})")
+        if isinstance(func, exp.Count):
+            return count, dt.BIGINT
+        total = var("RUN_SUM", types["sum"],
+                    lambda me: f"IIF({new} = 1, {nz(partials['sum'])}, {me} + {nz(partials['sum'])})")
+        if isinstance(func, exp.Sum):
+            return f"IIF({count} = 0, NULL, {total})", types["sum"]
+        return f"IIF({count} = 0, NULL, {total} / {count})", types["avg"]
+
     def _window_expression(self, stream: Stream, part_ports: list[str], order_ports: list[str],
-                           funcs: list[tuple[exp.Window, str]], lag_ports: list[str], label: str) -> Stream:
+                           funcs: list[tuple[exp.Window, str, str, int]], value_ports: dict[int, str],
+                           label: str) -> tuple[Stream, dict[str, str]]:
         new = self._passthrough(stream, P.EXPRESSION, f"EXP_{label}_WINDOW")
         node = new.node
         types = {p.name: p.type for p in node.ports}
         taken = {p.name.upper() for p in node.ports}
+        deferred: list[Port] = []   # variable ports evaluated after everything that reads their old value
+        var = _VariableBuilder(node, taken)
 
-        def var(base: str, typ: InfaType, expression: str) -> str:
-            name = unique_port_name(f"v_{base}", taken)
-            node.ports.append(Port(name, typ, P.VARIABLE, expression=expression))
-            return name
+        def deferred_var(base: str, typ: InfaType) -> Port:
+            port = Port(unique_port_name(f"v_{base}", taken), typ, P.VARIABLE)
+            deferred.append(port)
+            return port
 
-        names = {n for _, n in funcs}
-        need_ties = bool(names & {"RANK", "DENSE_RANK"})
+        names = {f[1] for f in funcs if f[2] == "rank"}
+        frames = {f[2] for f in funcs}
+        need_ties = bool(names & {"RANK", "DENSE_RANK"}) or "range" in frames
+        lag_ports = [value_ports[id(f[0])] for f in funcs if f[1] in ("LAG", "LEAD")]
         tracked = list(dict.fromkeys(part_ports + (order_ports if need_ties else []) + lag_ports))
         prev: dict[str, tuple[str, str]] = {}
         for p in tracked:   # names reserved now, ports appended after their uses
@@ -1110,44 +1276,191 @@ class MappingCompiler:
                         f"IIF({seen_name} = 0, 1, IIF({same(part_ports)}, 0, 1))" if part_ports
                         else f"IIF({seen_name} = 0, 1, 0)")
         tie = var("TIE", dt.INTEGER, f"IIF({new_group} = 1, 0, IIF({same(order_ports)}, 1, 0))") if need_ties else None
-        row_number = var("ROW_NUMBER", dt.BIGINT, f"IIF({new_group} = 1, 1, v_ROW_NUMBER + 1)")
-        # the self-reference above must use the actual port name
-        node.port(row_number).expression = f"IIF({new_group} = 1, 1, {row_number} + 1)"
+        row_number = var("ROW_NUMBER", dt.BIGINT, lambda me: f"IIF({new_group} = 1, 1, {me} + 1)")
         rank = dense = None
         if "RANK" in names:
-            rank = var("RANK", dt.BIGINT, "")
-            node.port(rank).expression = f"IIF({new_group} = 1, 1, IIF({tie} = 1, {rank}, {row_number}))"
+            rank = var("RANK", dt.BIGINT, lambda me: f"IIF({new_group} = 1, 1, IIF({tie} = 1, {me}, {row_number}))")
         if "DENSE_RANK" in names:
-            dense = var("DENSE_RANK", dt.BIGINT, "")
-            node.port(dense).expression = f"IIF({new_group} = 1, 1, IIF({tie} = 1, {dense}, {dense} + 1))"
+            dense = var("DENSE_RANK", dt.BIGINT, lambda me: f"IIF({new_group} = 1, 1, IIF({tie} = 1, {me}, {me} + 1))")
         lag_vars = {}
         for p in dict.fromkeys(lag_ports):
             lag_vars[p] = (var(f"LAG_{p}", types[p], prev[p][0]), var(f"LAG_{p}_NULL", dt.INTEGER, prev[p][1]))
+
+        # sequence numbers of partitions and of peer groups: ascending keys for sorted joins
+        sequences: dict[str, str] = {}
+        if frames & {"whole", "range"}:
+            part_seq = var("PARTITION_SEQ", dt.BIGINT, lambda me: f"IIF({new_group} = 1, {me} + 1, {me})")
+            sequences["partition"] = unique_port_name("PARTITION_SEQ", taken)
+            deferred.append(Port(sequences["partition"], dt.BIGINT, P.OUTPUT, expression=part_seq))
+        if "range" in frames:
+            peer_seq = var("PEER_SEQ", dt.BIGINT, lambda me: f"IIF({tie} = 0, {me} + 1, {me})")
+            sequences["peer"] = unique_port_name("PEER_SEQ", taken)
+            deferred.append(Port(sequences["peer"], dt.BIGINT, P.OUTPUT, expression=peer_seq))
+
+        outputs: dict[int, tuple[str, InfaType]] = {}
+        shifts: list[Port] = []
+        for w, name, frame, back in funcs:
+            if frame == "rows":
+                value = value_ports.get(id(w))
+                partials = {"rows": "1", "count": f"IIF(ISNULL({value}), 0, 1)" if value else "1",
+                            "sum": value or "1", "min": value or "", "max": value or ""}
+                outputs[id(w)] = self._running_function(var, new_group, w.this, partials,
+                                                        self._window_value_types(node, w.this, value))
+            elif frame == "bounded":
+                outputs[id(w)] = self._bounded_function(var, deferred_var, shifts, row_number, w.this, back,
+                                                        value_ports.get(id(w)), node)
+
+        node.ports.extend(shifts)
         for p in tracked:
             node.ports.append(Port(prev[p][0], types[p], P.VARIABLE, expression=p))
             node.ports.append(Port(prev[p][1], dt.INTEGER, P.VARIABLE, expression=f"IIF(ISNULL({p}), 1, 0)"))
         node.ports.append(Port(seen_name, dt.INTEGER, P.VARIABLE, expression="1"))
+        node.ports.extend(p for p in deferred if p.port_type == P.OUTPUT)
+        new.extra += list(sequences.values())
 
-        lag_iter = iter(lag_ports)
-        for w, name in funcs:
+        for w, name, frame, _ in funcs:
+            if frame in ("whole", "range"):
+                continue
             if name == "ROW_NUMBER":
                 expression, typ = row_number, dt.BIGINT
             elif name == "RANK":
                 expression, typ = rank, dt.BIGINT
             elif name == "DENSE_RANK":
                 expression, typ = dense, dt.BIGINT
-            else:
-                p = next(lag_iter)
+            elif name in ("LAG", "LEAD"):
+                p = value_ports[id(w)]
                 value, is_null = lag_vars[p]
                 default = w.this.args.get("default")
                 default_text = self._translator(new.node).translate(self._rewrite(default, stream)) \
                     if default is not None else "NULL"
                 expression = f"IIF({new_group} = 1, {default_text}, IIF({is_null} = 1, NULL, {value}))"
                 typ = types[p]
+            else:
+                expression, typ = outputs[id(w)]
             out = unique_port_name(f"{name}_{len(new.exprs) + 1}", taken)
             node.ports.append(Port(out, typ, P.OUTPUT, expression=expression))
             new.exprs[w.sql()] = out
-        return new
+        return new, sequences
+
+    def _bounded_function(self, var, deferred_var, shifts: list[Port], row_number: str, func: exp.AggFunc,
+                          back: int, value: str | None, node: PlanNode) -> tuple[str, InfaType]:
+        """SUM/COUNT/AVG over ROWS `back` PRECEDING: the previous `back` values
+        are kept in variable ports that shift by one every row."""
+        if value is None:   # COUNT(*): rows in the frame
+            return f"IIF({row_number} > {back}, {back + 1}, {row_number})", dt.BIGINT
+        types = self._window_value_types(node, func, value)
+        registers = [(deferred_var(f"WIN_{value}_{i}", types["value"]), deferred_var(f"WIN_{value}_{i}_SEEN", dt.INTEGER))
+                     for i in range(1, back + 1)]
+        present = f"IIF(ISNULL({value}), 0, 1)"
+        count_terms = [present] + [f"IIF({row_number} > {i}, {seen.name}, 0)" for i, (_, seen) in enumerate(registers, 1)]
+        sum_terms = [f"IIF(ISNULL({value}), 0, {value})"] + \
+            [f"IIF({row_number} > {i}, {val.name}, 0)" for i, (val, _) in enumerate(registers, 1)]
+        count = var("WIN_COUNT", dt.BIGINT, " + ".join(count_terms))
+        total = var("WIN_SUM", types["sum"], " + ".join(sum_terms))
+        # shift: register i takes register i-1's value, register 1 the current row
+        for i in range(back, 0, -1):
+            val, seen = registers[i - 1]
+            if i == 1:
+                val.expression, seen.expression = f"IIF(ISNULL({value}), 0, {value})", present
+            else:
+                val.expression, seen.expression = registers[i - 2][0].name, registers[i - 2][1].name
+            shifts += [val, seen]
+        if isinstance(func, exp.Count):
+            return count, dt.BIGINT
+        if isinstance(func, exp.Sum):
+            return f"IIF({count} = 0, NULL, {total})", types["sum"]
+        return f"IIF({count} = 0, NULL, {total} / {count})", types["avg"]
+
+    def _window_whole(self, stream: Stream, funcs: list[tuple[exp.Window, str, str, int]], partition_seq: str,
+                      label: str) -> Stream:
+        """Aggregates over whole partitions: a sorted Aggregator per partition
+        number, joined back to every row of the partition."""
+        in_types = {p.name: p.type for p in stream.node.ports}
+        translator = self._translator(in_types, allow_aggregates=True)
+        node = self.plan.add(P.AGGREGATOR, f"AGG_{label}_WINDOW", attributes={"Sorted Input": "YES"})
+        node.ports.append(Port(partition_seq, in_types[partition_seq], P.INPUT_OUTPUT, expression=partition_seq,
+                               group_by=True))
+        rewritten = [(w, name, self._rewrite_window_function(w.this, stream)) for w, name, _, _ in funcs]
+        inputs = list(dict.fromkeys(c.name for _, _, r in rewritten for c in r.find_all(exp.Column)
+                                    if c.name != partition_seq))
+        for port in inputs:
+            node.ports.append(Port(port, in_types[port], P.INPUT))
+        taken = {p.name.upper() for p in node.ports}
+        outputs = {}
+        for w, name, r in rewritten:
+            out = unique_port_name(f"{name}_OVER_PARTITION", taken)
+            node.ports.append(Port(out, translator.type_of(r), P.OUTPUT, expression=translator.translate(r)))
+            outputs[w.sql()] = out
+        self.plan.link(stream.node, node, [(p, p) for p in [partition_seq] + inputs])
+        master = Stream(node=node, extra=[partition_seq] + list(outputs.values()))
+        joined, renamed = self._sorted_join(stream, master, [partition_seq], [partition_seq], f"JNR_{label}_WINDOW")
+        result = stream.with_node(joined.node)
+        for sql, port in outputs.items():
+            result.exprs[sql] = renamed[port]
+        return result
+
+    def _window_range(self, stream: Stream, funcs: list[tuple[exp.Window, str, str, int]], partition_seq: str,
+                      peer_seq: str, value_ports: dict[int, str], label: str) -> Stream:
+        """Running aggregates with SQL's default RANGE frame, where rows tied
+        on ORDER BY (peers) share one value: aggregate per peer group, run the
+        totals across peer groups, join back on the peer group number."""
+        in_types = {p.name: p.type for p in stream.node.ports}
+        peers = self.plan.add(P.AGGREGATOR, f"AGG_{label}_WINDOW_PEERS", attributes={"Sorted Input": "YES"})
+        peers.ports.append(Port(peer_seq, in_types[peer_seq], P.INPUT_OUTPUT, expression=peer_seq, group_by=True))
+        peers.ports.append(Port(partition_seq, in_types[partition_seq], P.INPUT_OUTPUT))   # constant per peer group
+        values = list(dict.fromkeys(v for f in funcs if (v := value_ports.get(id(f[0])))))
+        for v in values:
+            peers.ports.append(Port(v, in_types[v], P.INPUT))
+        taken = {p.name.upper() for p in peers.ports}
+        translator = self._translator(in_types, allow_aggregates=True)
+        partial_ports: dict[tuple[str | None, str], str] = {}
+
+        def partial(value: str | None, kind: str) -> str:
+            if (value, kind) not in partial_ports:
+                expression = {"rows": exp.Count(this=exp.Star()), "count": exp.Count(this=_port_ref(value or "")),
+                              "sum": exp.Sum(this=_port_ref(value or "")), "min": exp.Min(this=_port_ref(value or "")),
+                              "max": exp.Max(this=_port_ref(value or ""))}[kind]
+                name = unique_port_name(f"PEER_{kind.upper()}" + (f"_{value}" if value else ""), taken)
+                peers.ports.append(Port(name, translator.type_of(expression), P.OUTPUT,
+                                        expression=translator.translate(expression)))
+                partial_ports[(value, kind)] = name
+            return partial_ports[(value, kind)]
+
+        plans = []
+        for w, name, _, _ in funcs:
+            value = value_ports.get(id(w))
+            func = w.this
+            needed = ["rows"] if value is None else (
+                ["count", "sum"] if isinstance(func, (exp.Sum, exp.Avg)) else
+                ["count"] if isinstance(func, exp.Count) else ["min" if isinstance(func, exp.Min) else "max"])
+            plans.append((w, name, value, {k: partial(value, k) for k in needed}))
+        self.plan.link(stream.node, peers, [(p.name, p.name) for p in peers.ports if p.port_type != P.OUTPUT])
+
+        running = self._passthrough(Stream(node=peers, extra=[p.name for p in peers.ports if p.port_type != P.INPUT]),
+                                    P.EXPRESSION, f"EXP_{label}_WINDOW_RUNNING")
+        node = running.node
+        run_taken = {p.name.upper() for p in node.ports}
+        var = _VariableBuilder(node, run_taken)
+
+        last_partition = unique_port_name("v_LAST_PARTITION", run_taken)
+        new_partition = var("NEW_PARTITION", dt.INTEGER, f"IIF({partition_seq} = {last_partition}, 0, 1)")
+        outputs = {}
+        for w, name, value, partials in plans:
+            text, typ = self._running_function(var, new_partition, w.this, partials,
+                                               self._window_value_types(stream.node, w.this, value))
+            outputs[w.sql()] = (text, typ, name)
+        node.ports.append(Port(last_partition, dt.BIGINT, P.VARIABLE, expression=partition_seq))
+        result_ports = []
+        for sql, (text, typ, name) in outputs.items():
+            out = unique_port_name(f"{name}_RUNNING", run_taken)
+            node.ports.append(Port(out, typ, P.OUTPUT, expression=text))
+            result_ports.append((sql, out))
+        master = Stream(node=node, extra=[peer_seq] + [p for _, p in result_ports])
+        joined, renamed = self._sorted_join(stream, master, [peer_seq], [peer_seq], f"JNR_{label}_WINDOW")
+        result = stream.with_node(joined.node)
+        for sql, port in result_ports:
+            result.exprs[sql] = renamed[port]
+        return result
 
     # ------------------------------------------------------------------
     # SELECT list

@@ -384,7 +384,128 @@ class Clauses(unittest.TestCase):
 
     def test_unsupported_window_function(self):
         with self.assertRaises(UnsupportedSqlError):
-            build("SELECT SUM(o.ORDER_AMOUNT) OVER (PARTITION BY o.ORDER_ID) AS TOTAL FROM STG_ORDERS o")
+            build("SELECT SUM(o.ORDER_AMOUNT) OVER (PARTITION BY o.ORDER_ID ORDER BY o.ORDER_DATE "
+                  "ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING) AS TOTAL FROM STG_ORDERS o")
+
+
+class WindowAggregates(unittest.TestCase):
+    """Aggregate functions with OVER (...): whole partitions, running totals
+    (RANGE and ROWS frames) and ROWS n PRECEDING frames."""
+
+    @staticmethod
+    def variables(m: Mapping, name: str) -> list[tuple[str, str]]:
+        t = next(t for t in m.transformations() if t.get("NAME") == name)
+        return [(f.get("NAME"), f.get("EXPRESSION")) for f in t.findall("TRANSFORMFIELD")
+                if f.get("PORTTYPE") == "LOCAL VARIABLE"]
+
+    def test_whole_partition_aggregate_joins_back_on_partition_number(self):
+        m = build("SELECT o.ORDER_ID, SUM(o.ORDER_AMOUNT) OVER (PARTITION BY o.ORDER_DATE) AS TOTAL FROM STG_ORDERS o")
+        self.assertEqual(len(m.transformations("Source Qualifier")), 1)          # read once
+        self.assertEqual([n for n, f in m.ports(m.one("Sorter")).items() if f.get("ISSORTKEY") == "YES"],
+                         ["ORDER_DATE"])
+        self.assertIn(("v_PARTITION_SEQ", "IIF(v_NEW_GROUP = 1, v_PARTITION_SEQ + 1, v_PARTITION_SEQ)"),
+                      self.variables(m, "EXP_ORDERS_OUT_WINDOW"))
+        agg = m.one("Aggregator")
+        self.assertEqual(m.attr(agg, "Sorted Input"), "YES")
+        self.assertEqual(m.ports(agg)["PARTITION_SEQ"].get("EXPRESSIONTYPE"), "GROUPBY")
+        self.assertEqual(m.ports(agg)["SUM_OVER_PARTITION"].get("EXPRESSION"), "SUM(ORDER_AMOUNT)")
+        joiner = m.one("Joiner")
+        self.assertEqual((m.attr(joiner, "Sorted Input"), m.attr(joiner, "Join Type"), m.attr(joiner, "Join Condition")),
+                         ("YES", "Master Outer Join", "PARTITION_SEQ1 = PARTITION_SEQ"))
+
+    def test_null_partition_keys_form_one_partition(self):
+        m = build("SELECT o.ORDER_ID, COUNT(*) OVER (PARTITION BY o.ORDER_DATE) AS CNT FROM STG_ORDERS o")
+        new_group = dict(self.variables(m, "EXP_ORDERS_OUT_WINDOW"))["v_NEW_GROUP"]
+        self.assertIn("IIF(ISNULL(ORDER_DATE), v_PREV_ORDER_DATE_NULL = 1", new_group)
+        self.assertEqual(m.ports(m.one("Aggregator"))["COUNT_OVER_PARTITION"].get("EXPRESSION"), "COUNT(*)")
+
+    def test_share_of_partition_total(self):
+        m = build("SELECT o.ORDER_ID, o.ORDER_AMOUNT / SUM(o.ORDER_AMOUNT) OVER (PARTITION BY o.ORDER_DATE) AS TOTAL "
+                  "FROM STG_ORDERS o")
+        self.assertIn("ORDER_AMOUNT / SUM_OVER_PARTITION", m.expressions())
+
+    def test_empty_over_and_filter_clause(self):
+        m = build("SELECT o.ORDER_ID, SUM(o.ORDER_AMOUNT) FILTER (WHERE o.ORDER_AMOUNT > 1) OVER () AS TOTAL "
+                  "FROM STG_ORDERS o")
+        self.assertEqual(m.transformations("Sorter"), [])                       # one partition: no sort needed
+        self.assertIn("SUM(ORDER_AMOUNT, ORDER_AMOUNT > 1)", m.expressions())
+
+    def test_default_frame_gives_peers_the_same_running_total(self):
+        m = build("SELECT o.ORDER_ID, SUM(o.ORDER_AMOUNT) OVER (PARTITION BY o.ORDER_DATE ORDER BY o.ORDER_ID) AS TOTAL "
+                  "FROM STG_ORDERS o")
+        self.assertIn(("v_PEER_SEQ", "IIF(v_TIE = 0, v_PEER_SEQ + 1, v_PEER_SEQ)"),
+                      self.variables(m, "EXP_ORDERS_OUT_WINDOW"))
+        peers = m.ports(next(t for t in m.transformations("Aggregator") if t.get("NAME").endswith("PEERS")))
+        self.assertEqual(peers["PEER_SEQ"].get("EXPRESSIONTYPE"), "GROUPBY")
+        self.assertEqual(peers["PEER_SUM_ORDER_AMOUNT"].get("EXPRESSION"), "SUM(ORDER_AMOUNT)")
+        running = dict(self.variables(m, "EXP_ORDERS_OUT_WINDOW_RUNNING"))
+        self.assertEqual(running["v_NEW_PARTITION"], "IIF(PARTITION_SEQ = v_LAST_PARTITION, 0, 1)")
+        self.assertEqual(running["v_RUN_SUM"], "IIF(v_NEW_PARTITION = 1, IIF(ISNULL(PEER_SUM_ORDER_AMOUNT), 0, "
+                         "PEER_SUM_ORDER_AMOUNT), v_RUN_SUM + IIF(ISNULL(PEER_SUM_ORDER_AMOUNT), 0, PEER_SUM_ORDER_AMOUNT))")
+        self.assertEqual(m.attr(m.one("Joiner"), "Join Condition"), "PEER_SEQ1 = PEER_SEQ")
+
+    def test_rows_frame_runs_row_by_row(self):
+        m = build("SELECT o.ORDER_ID, AVG(o.ORDER_AMOUNT) OVER (PARTITION BY o.ORDER_DATE ORDER BY o.ORDER_ID "
+                  "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS TOTAL FROM STG_ORDERS o")
+        self.assertEqual(m.transformations("Joiner"), [])
+        self.assertEqual(m.transformations("Aggregator"), [])
+        variables = dict(self.variables(m, "EXP_ORDERS_OUT_WINDOW"))
+        self.assertEqual(variables["v_RUN_COUNT"],
+                         "IIF(v_NEW_GROUP = 1, IIF(ISNULL(ORDER_AMOUNT), 0, 1), v_RUN_COUNT + IIF(ISNULL(ORDER_AMOUNT), 0, 1))")
+        self.assertIn("IIF(v_RUN_COUNT = 0, NULL, v_RUN_SUM / v_RUN_COUNT)", m.expressions())
+
+    def test_running_min_and_max_skip_nulls(self):
+        m = build("SELECT o.ORDER_ID, MIN(o.ORDER_AMOUNT) OVER (ORDER BY o.ORDER_ID ROWS UNBOUNDED PRECEDING) AS TOTAL, "
+                  "MAX(o.ORDER_AMOUNT) OVER (ORDER BY o.ORDER_ID) AS PREV_AMOUNT FROM STG_ORDERS o")
+        rows = self.variables(m, "EXP_ORDERS_OUT_WINDOW")
+        names = [n for n, _ in rows]
+        self.assertLess(names.index("v_RUN_MIN"), names.index("v_RUN_MIN_SEEN"))   # reads the previous flag
+        self.assertIn("IIF(v_RUN_MIN_SEEN = 0, NULL, v_RUN_MIN)", m.expressions())
+        self.assertIn("IIF(v_RUN_MAX_SEEN = 0, NULL, v_RUN_MAX)", m.expressions())
+
+    def test_rows_preceding_frame_keeps_previous_values(self):
+        m = build("SELECT o.ORDER_ID, SUM(o.ORDER_AMOUNT) OVER (PARTITION BY o.ORDER_DATE ORDER BY o.ORDER_ID "
+                  "ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS TOTAL, COUNT(*) OVER (PARTITION BY o.ORDER_DATE "
+                  "ORDER BY o.ORDER_ID ROWS 2 PRECEDING) AS CNT FROM STG_ORDERS o")
+        variables = self.variables(m, "EXP_ORDERS_OUT_WINDOW")
+        values = dict(variables)
+        self.assertEqual(values["v_WIN_SUM"], "IIF(ISNULL(ORDER_AMOUNT), 0, ORDER_AMOUNT) + "
+                         "IIF(v_ROW_NUMBER > 1, v_WIN_ORDER_AMOUNT_1, 0) + IIF(v_ROW_NUMBER > 2, v_WIN_ORDER_AMOUNT_2, 0)")
+        names = [n for n, _ in variables]
+        # shift from the oldest register down, after the sum has read them
+        self.assertLess(names.index("v_WIN_SUM"), names.index("v_WIN_ORDER_AMOUNT_2"))
+        self.assertLess(names.index("v_WIN_ORDER_AMOUNT_2"), names.index("v_WIN_ORDER_AMOUNT_1"))
+        self.assertEqual(values["v_WIN_ORDER_AMOUNT_2"], "v_WIN_ORDER_AMOUNT_1")
+        self.assertIn("IIF(v_ROW_NUMBER > 2, 3, v_ROW_NUMBER)", m.expressions())
+
+    def test_window_over_aggregated_rows(self):
+        m = build("SELECT o.ORDER_DATE, SUM(o.ORDER_AMOUNT) AS TOTAL, "
+                  "SUM(SUM(o.ORDER_AMOUNT)) OVER () AS ORDER_AMOUNT FROM STG_ORDERS o GROUP BY o.ORDER_DATE")
+        window_agg = next(t for t in m.transformations("Aggregator") if t.get("NAME").endswith("WINDOW"))
+        self.assertEqual(m.ports(window_agg)["SUM_OVER_PARTITION"].get("EXPRESSION"), "SUM(TOTAL)")
+
+    def test_shares_the_sort_with_ranking_functions(self):
+        m = build("SELECT o.ORDER_ID, RANK() OVER (PARTITION BY o.ORDER_DATE ORDER BY o.ORDER_ID) AS RN, "
+                  "COUNT(o.ORDER_ID) OVER (PARTITION BY o.ORDER_DATE ORDER BY o.ORDER_ID) AS CNT, "
+                  "MAX(o.ORDER_AMOUNT) OVER (PARTITION BY o.ORDER_DATE ORDER BY o.ORDER_ID "
+                  "RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS TOTAL FROM STG_ORDERS o")
+        self.assertEqual(len(m.transformations("Sorter")), 1)
+        self.assertEqual(len(m.transformations("Joiner")), 2)    # whole partition + peers
+
+    def test_unsupported_window_aggregates(self):
+        frame = "OVER (PARTITION BY o.ORDER_DATE ORDER BY o.ORDER_ID {})"
+        cases = [
+            "SUM(o.ORDER_AMOUNT) " + frame.format("ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING"),
+            "SUM(o.ORDER_AMOUNT) " + frame.format("RANGE BETWEEN 5 PRECEDING AND CURRENT ROW"),
+            "SUM(o.ORDER_AMOUNT) " + frame.format("ROWS BETWEEN 101 PRECEDING AND CURRENT ROW"),
+            "MIN(o.ORDER_AMOUNT) " + frame.format("ROWS BETWEEN 2 PRECEDING AND CURRENT ROW"),
+            "MEDIAN(o.ORDER_AMOUNT) " + frame.format(""),
+            "SUM(o.ORDER_AMOUNT) FILTER (WHERE o.ORDER_AMOUNT > 1) " + frame.format(""),
+            "COUNT(DISTINCT o.ORDER_AMOUNT) OVER (PARTITION BY o.ORDER_DATE)",
+        ]
+        for window in cases:
+            with self.subTest(window=window), self.assertRaises(UnsupportedSqlError):
+                build(f"SELECT o.ORDER_ID, {window} AS TOTAL FROM STG_ORDERS o")
 
 
 class SetOperations(unittest.TestCase):

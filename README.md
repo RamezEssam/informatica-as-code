@@ -37,6 +37,10 @@ Select items are matched to target columns by name (case-insensitive).
 | GROUP BY, aggregates, HAVING | Aggregator (+ Filter) |
 | `COUNT/SUM/AVG(DISTINCT x)` | one sorted pipeline split into branches: main Aggregator + per argument a de-duplicating and an aggregating Aggregator, joined back with sorted-input Joiners on NULL-safe group keys |
 | `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD` | Sorter + Expression with variable ports |
+| aggregate `OVER (PARTITION BY ...)` with no ORDER BY, or a frame `UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` | Sorter + Expression that numbers the partitions; a sorted Aggregator per partition number, joined back with a sorted Joiner |
+| `SUM/COUNT/AVG/MIN/MAX OVER (... ORDER BY ...)` (default `RANGE` frame) | running total per group of tied rows: a sorted Aggregator per tie group, an Expression that accumulates within the partition, joined back so tied rows share a value |
+| `... ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` | running total row by row in the window Expression |
+| `SUM/COUNT/AVG ... ROWS BETWEEN n PRECEDING AND CURRENT ROW` (n ≤ 100) | the previous n values kept in variable ports that shift each row |
 | SELECT list | Expression |
 | DISTINCT | Source Qualifier *Select Distinct*, or Aggregator |
 | ORDER BY | Sorter |
@@ -47,8 +51,19 @@ Select items are matched to target columns by name (case-insensitive).
 | `x IN (SELECT ...)` / `EXISTS` on a single table | inside that table's Source Filter |
 
 Anything without a faithful equivalent is rejected with an error instead of being approximated. Examples are
-`DISTINCT` over several expressions (`COUNT(DISTINCT a, b)`), window aggregates such as `SUM() OVER`, scalar
-subqueries, non-equi outer joins, and unknown functions.
+`DISTINCT` over several expressions (`COUNT(DISTINCT a, b)`), scalar subqueries, non-equi outer joins, and
+unknown functions. For window functions, the rejected cases are:
+
+* frames that reach forward, such as `ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING`;
+* `RANGE n PRECEDING`;
+* MIN/MAX over `ROWS n PRECEDING`;
+* any aggregate other than SUM/COUNT/AVG/MIN/MAX in a running frame (MEDIAN, PERCENTILE, STDDEV and so on work
+  only over a whole partition);
+* `FILTER (WHERE ...)` on a running frame;
+* `DISTINCT` inside `OVER`.
+
+All window functions follow the sorted row order of one pipeline. If the session uses partitioning, partition
+it on the `PARTITION BY` columns at the window Sorter.
 
 ## Checking output
 

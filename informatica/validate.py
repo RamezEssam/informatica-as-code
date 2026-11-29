@@ -285,6 +285,37 @@ def validate_mapping_xml(xml: str, registry: RegistryProvider, source_ref_format
         back = {from_field: to for to, (src, from_field) in links_into[node].items() if src == parent}
         return [back[k] for k in order if k in back]
 
+    def counter_port(node: str, field_name: str, depth: int = 0) -> bool:
+        """True when `field_name` of `node` carries a non-decreasing row counter:
+        an Expression output reading a variable `v = IIF(cond, v + 1, v)`, passed
+        on unchanged through transformations that keep row order."""
+        t = transformations.get(node)
+        if t is None or depth > 100:
+            return False
+        fields = {f.get("NAME"): f for f in t.findall("TRANSFORMFIELD")}
+        f = fields.get(field_name)
+        if f is None:
+            return False
+        typ = t.get("TYPE")
+        if typ == "Expression" and f.get("PORTTYPE") == "OUTPUT":
+            variable = fields.get(f.get("EXPRESSION") or "")
+            if variable is None or variable.get("PORTTYPE") != "LOCAL VARIABLE":
+                return False
+            v = re.escape(variable.get("NAME"))
+            return re.fullmatch(rf"IIF\(.+, {v} \+ 1, {v}\)", variable.get("EXPRESSION") or "") is not None
+        keeps_order = typ in ("Expression", "Filter") or (
+            typ in ("Aggregator", "Joiner") and _attr(t, "Sorted Input") == "YES")
+        if not keeps_order or field_name not in links_into[node]:
+            return False
+        if typ == "Joiner" and f.get("PORTTYPE") == "INPUT/OUTPUT/MASTER":
+            return False
+        source, source_field = links_into[node][field_name]
+        return counter_port(source, source_field, depth + 1)
+
+    def counter_input(node: str, field_name: str) -> bool:
+        source = links_into[node].get(field_name)
+        return source is not None and counter_port(source[0], source[1])
+
     def constant_port(node: str, field_name: str) -> bool:
         source = links_into[node].get(field_name)
         if source is None or source[0] not in transformations:
@@ -299,6 +330,8 @@ def validate_mapping_xml(xml: str, registry: RegistryProvider, source_ref_format
         fields = {f.get("NAME"): f for f in t.findall("TRANSFORMFIELD")}
         if t.get("TYPE") == "Aggregator":
             groups = [n for n, f in fields.items() if f.get("EXPRESSIONTYPE") == "GROUPBY"]
+            if len(groups) == 1 and counter_input(name, groups[0]):
+                continue      # grouped by a row counter: always in order
             order = input_order(name, set(fields))
             if order is None or order[:len(groups)] != groups:
                 problems.append(f"{name}: sorted input, but rows are not sorted by its group-by ports {groups}")
@@ -309,6 +342,8 @@ def validate_mapping_xml(xml: str, registry: RegistryProvider, source_ref_format
                 keys = [m if side == "master" else d for m, d in terms]
                 if all(constant_port(name, k) for k in keys):
                     continue          # one constant key: every row has the same key, trivially sorted
+                if len(keys) == 1 and counter_input(name, keys[0]):
+                    continue          # joined on a row counter: always in order
                 order = input_order(name, ports_)
                 if order is None or order[:len(keys)] != keys:
                     problems.append(f"{name}: sorted input, but the {side} rows are not sorted by {keys}")
