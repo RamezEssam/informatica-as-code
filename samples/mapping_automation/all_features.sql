@@ -32,18 +32,19 @@ ifrs_ids AS (
     SELECT a.CUS_ID FROM active_ids a
 ),
 
--- GROUP BY on an expression, aggregates, a conditional aggregate, a percentile, HAVING,
--- and an IN (subquery) that runs inside the Source Filter.
+-- GROUP BY on an expression, aggregates, COUNT(DISTINCT) (split sorted pipeline),
+-- a conditional aggregate, a percentile, HAVING, and an IN (subquery) that runs inside the Source Filter.
 exposure AS (
     SELECT TRIM(i.CUS_ID) AS CUS_ID,
            SUM(i.AMT_TOTAL_OUT_USD) AS TOTAL_EXPOSURE,
            COUNT(*) AS CONTRACTS,
+           COUNT(DISTINCT i.CONT_LD) AS DISTINCT_CONTRACTS,
            COUNT(*) FILTER (WHERE i.AMT_TOTAL_OUT_USD > 1000000) AS LARGE_CONTRACTS,
            PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY i.AMT_TOTAL_OUT_USD) AS P90_EXPOSURE
     FROM STG_IFRS9_EGP_CORPORATE i
     WHERE i.CUS_ID IN (SELECT o.CUS_ID FROM STG_ORDERS o WHERE o.STATUS = 'OPEN')
     GROUP BY TRIM(i.CUS_ID)
-    HAVING SUM(i.AMT_TOTAL_OUT_USD) > 0
+    HAVING SUM(i.AMT_TOTAL_OUT_USD) > 0 AND COUNT(DISTINCT i.CONT_LD) >= 1
 ),
 
 -- Window functions: ROW_NUMBER, LAG and DENSE_RANK on one partition, RANK on another ordering.

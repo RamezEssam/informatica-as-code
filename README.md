@@ -35,6 +35,7 @@ Select items are matched to target columns by name (case-insensitive).
 | other WHERE predicates | Filter |
 | `[INNER/LEFT/RIGHT/FULL/CROSS] JOIN`, comma joins | Joiner (the preserved side is detail) |
 | GROUP BY, aggregates, HAVING | Aggregator (+ Filter) |
+| `COUNT/SUM/AVG(DISTINCT x)` | one sorted pipeline split into branches: main Aggregator + per argument a de-duplicating and an aggregating Aggregator, joined back with sorted-input Joiners on NULL-safe group keys |
 | `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD` | Sorter + Expression with variable ports |
 | SELECT list | Expression |
 | DISTINCT | Source Qualifier *Select Distinct*, or Aggregator |
@@ -46,8 +47,8 @@ Select items are matched to target columns by name (case-insensitive).
 | `x IN (SELECT ...)` / `EXISTS` on a single table | inside that table's Source Filter |
 
 Anything without a faithful equivalent is rejected with an error instead of being approximated. Examples are
-`COUNT(DISTINCT ...)`, window aggregates such as `SUM() OVER`, scalar subqueries, non-equi outer joins, and
-unknown functions.
+`DISTINCT` over several expressions (`COUNT(DISTINCT a, b)`), window aggregates such as `SUM() OVER`, scalar
+subqueries, non-equi outer joins, and unknown functions.
 
 ## Checking output
 

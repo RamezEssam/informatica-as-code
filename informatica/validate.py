@@ -23,6 +23,10 @@ _KEYWORDS = {"AND", "OR", "NOT", "NULL", "TRUE", "FALSE", "SYSDATE", "SESSSTARTT
 _TOKEN = re.compile(r"'[^']*'|\b[A-Za-z_][A-Za-z0-9_$#]*\b(\s*\()?")
 
 
+def _attr(t: ET.Element, name: str) -> str | None:
+    return next((a.get("VALUE") for a in t.findall("TABLEATTRIBUTE") if a.get("NAME") == name), None)
+
+
 def expression_identifiers(expression: str) -> set[str]:
     """Port-like identifiers in an Informatica expression (functions,
     keywords and string literals excluded)."""
@@ -222,8 +226,92 @@ def validate_mapping_xml(xml: str, registry: RegistryProvider, source_ref_format
         if len(sides[True]) != 1 or len(sides[False]) != 1:
             problems.append(f"{name}: master and detail must each come from exactly one transformation")
             continue
-        if origins(next(iter(sides[True]))) & origins(next(iter(sides[False]))):
-            problems.append(f"{name}: master and detail come from the same pipeline")
+        sorted_input = _attr(t, "Sorted Input") == "YES"
+        if not sorted_input and origins(next(iter(sides[True]))) & origins(next(iter(sides[False]))):
+            problems.append(f"{name}: master and detail come from the same pipeline (needs sorted input)")
+
+    # ---- sorted input: rows must arrive ordered by the grouping/join keys ---
+    links_into: dict[str, dict[str, tuple[str, str]]] = defaultdict(dict)   # to -> to_field -> (from, from_field)
+    for c in mapping.findall("CONNECTOR"):
+        links_into[c.get("TOINSTANCE")][c.get("TOFIELD")] = (c.get("FROMINSTANCE"), c.get("FROMFIELD"))
+
+    def order_of(node: str, depth: int = 0) -> list[str] | None:
+        """Port names (of `node`) its output rows are sorted by, None if unsorted."""
+        t = transformations.get(node)
+        if t is None or depth > 100:
+            return None
+        typ = t.get("TYPE")
+        if typ == "Sorter":
+            return [f.get("NAME") for f in t.findall("TRANSFORMFIELD") if f.get("ISSORTKEY") == "YES"]
+        if typ not in ("Expression", "Filter", "Aggregator", "Joiner"):
+            return None
+        if typ in ("Aggregator", "Joiner") and _attr(t, "Sorted Input") != "YES":
+            return None
+        if typ == "Joiner":   # sorted Normal / Master Outer joins keep the detail order
+            if _attr(t, "Join Type") not in ("Normal Join", "Master Outer Join"):
+                return None
+            masters = {f.get("NAME") for f in t.findall("TRANSFORMFIELD")
+                       if f.get("PORTTYPE") == "INPUT/OUTPUT/MASTER"}
+            incoming = {to: src for to, src in links_into[node].items() if to not in masters}
+        else:
+            incoming = links_into[node]
+        upstream = {src for src, _ in incoming.values()}
+        if len(upstream) != 1:
+            return None
+        parent = next(iter(upstream))
+        parent_order = order_of(parent, depth + 1)
+        if parent_order is None:
+            return None
+        back = {from_field: to for to, (_, from_field) in incoming.items()}
+        result = []
+        for key in parent_order:      # keys survive while the port is passed on
+            if key not in back:
+                break
+            result.append(back[key])
+        if typ == "Aggregator":
+            groups = [f.get("NAME") for f in t.findall("TRANSFORMFIELD") if f.get("EXPRESSIONTYPE") == "GROUPBY"]
+            result = result[:len(groups)]
+        return result
+
+    def input_order(node: str, fields: set[str]) -> list[str] | None:
+        """Order of the rows reaching `node` through `fields`, named as `node`'s ports."""
+        sources = {links_into[node][f][0] for f in fields if f in links_into[node]}
+        if len(sources) != 1:
+            return None
+        parent = next(iter(sources))
+        order = order_of(parent)
+        if order is None:
+            return None
+        back = {from_field: to for to, (src, from_field) in links_into[node].items() if src == parent}
+        return [back[k] for k in order if k in back]
+
+    def constant_port(node: str, field_name: str) -> bool:
+        source = links_into[node].get(field_name)
+        if source is None or source[0] not in transformations:
+            return False
+        upstream = transformations[source[0]]
+        f = next((f for f in upstream.findall("TRANSFORMFIELD") if f.get("NAME") == source[1]), None)
+        return f is not None and f.get("PORTTYPE") == "OUTPUT" and re.fullmatch(r"\d+", f.get("EXPRESSION") or "") is not None
+
+    for name, t in transformations.items():
+        if _attr(t, "Sorted Input") != "YES":
+            continue
+        fields = {f.get("NAME"): f for f in t.findall("TRANSFORMFIELD")}
+        if t.get("TYPE") == "Aggregator":
+            groups = [n for n, f in fields.items() if f.get("EXPRESSIONTYPE") == "GROUPBY"]
+            order = input_order(name, set(fields))
+            if order is None or order[:len(groups)] != groups:
+                problems.append(f"{name}: sorted input, but rows are not sorted by its group-by ports {groups}")
+        elif t.get("TYPE") == "Joiner":
+            terms = [[x.strip() for x in term.split("=")] for term in _attr(t, "Join Condition").split(" AND ")]
+            masters = {n for n, f in fields.items() if f.get("PORTTYPE") == "INPUT/OUTPUT/MASTER"}
+            for side, ports_ in (("master", masters), ("detail", set(fields) - masters)):
+                keys = [m if side == "master" else d for m, d in terms]
+                if all(constant_port(name, k) for k in keys):
+                    continue          # one constant key: every row has the same key, trivially sorted
+                order = input_order(name, ports_)
+                if order is None or order[:len(keys)] != keys:
+                    problems.append(f"{name}: sorted input, but the {side} rows are not sorted by {keys}")
 
     target_instances = {i.get("NAME") for i in mapping.findall("INSTANCE") if i.get("TYPE") == "TARGET"}
     ordered = {o.get("TARGETINSTANCE") for o in mapping.findall("TARGETLOADORDER")}

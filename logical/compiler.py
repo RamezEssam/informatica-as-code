@@ -757,6 +757,27 @@ class MappingCompiler:
     # GROUP BY / aggregates
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _null_safe_key(port: str, t: InfaType) -> tuple[str, InfaType]:
+        """A never-NULL string equal for equal values, NULL included (a Joiner
+        never matches NULL keys, SQL grouping and set operations do)."""
+        text = port if t.is_string else (f"TO_CHAR({port}, 'YYYY-MM-DD HH24:MI:SS.NS')" if t.is_temporal
+                                          else f"TO_CHAR({port})")
+        width = t.precision + 1 if t.is_string else t.precision + 40
+        return f"IIF(ISNULL({port}), '~', '#' || {text})", dt.string(width, t.datatype == "nstring")
+
+    @staticmethod
+    def _distinct_argument(agg: exp.Expression) -> exp.Expression | None:
+        """The argument of AGG(DISTINCT x) [FILTER (...)], or None for other aggregates.
+        MIN/MAX(DISTINCT x) equal MIN/MAX(x) and are not treated as distinct."""
+        inner = agg.this if isinstance(agg, exp.Filter) else agg
+        argument = inner.this if isinstance(inner, exp.AggFunc) else None
+        if not isinstance(argument, exp.Distinct) or isinstance(inner, (exp.Min, exp.Max)):
+            return None
+        if len(argument.expressions) != 1:
+            raise UnsupportedSqlError(f"DISTINCT over several expressions is not supported: {agg.sql()}")
+        return argument.expressions[0]
+
     def _aggregate(self, stream: Stream, select: exp.Select, label: str) -> Stream:
         group = select.args.get("group")
         group_exprs = list(group.expressions) if group is not None else []
@@ -767,6 +788,15 @@ class MappingCompiler:
         stream, group_ports = self._ensure_ports(stream, group_exprs, f"EXP_{label}_GROUP_KEYS", "GROUP_KEY")
         group_by_sql = {g.sql(): p for g, p in zip(group_exprs, group_ports)}
         group_port_set = {p.upper() for p in group_ports}
+
+        sources = [i.unalias() for i in select.expressions] + ([having.this] if having else []) + \
+            ([o.this for o in order.expressions] if order else [])
+        all_aggs: dict[str, exp.Expression] = {}
+        for source in sources:
+            for agg in _aggregates(source):
+                all_aggs.setdefault(agg.sql(), agg)
+        if any(self._distinct_argument(a) is not None for a in all_aggs.values()):
+            return self._aggregate_split(stream, list(all_aggs.values()), group_exprs, group_ports, label)
 
         def rewrite_output(e: exp.Expression) -> exp.Expression:
             """Aggregator output: aggregates read any input; anything outside
@@ -841,6 +871,177 @@ class MappingCompiler:
             post.exprs[key] = name
         self.plan.link(stream.node, node, links)
         return post
+
+    def _aggregate_split(self, stream: Stream, aggs: list[exp.Expression], group_exprs: list[exp.Expression],
+                         group_ports: list[str], label: str) -> Stream:
+        """GROUP BY with DISTINCT aggregates, computed on one pipeline.
+
+        An Aggregator has no DISTINCT, so each distinct argument gets its own
+        branch that first collapses duplicates and then aggregates.  All
+        branches split from one sorted pipeline and are joined back with
+        sorted-input Joiners (the only way PowerCenter joins branches of the
+        same pipeline)::
+
+            [EXP keys] -> SRT (group keys, first distinct argument)
+               |-> AGG main (sorted): group columns + plain aggregates ----------> JNR detail
+               '-> [SRT] [FIL] AGG (sorted; keys + x) -> AGG (sorted; keys): f(x) -> JNR master
+
+        The join keys are NULL-safe strings built from the group columns, and
+        the data is sorted on those strings so their order is the order the
+        Joiners see.  Every step between the Sorter and the Joiners keeps row
+        order.
+        """
+        group_by_sql = {g.sql(): p for g, p in zip(group_exprs, group_ports)}
+        group_cols = list(dict.fromkeys(group_ports))
+
+        branches: dict[tuple[str, str], dict] = {}
+        plain: list[exp.Expression] = []
+        for agg in aggs:
+            argument = self._distinct_argument(agg)
+            if argument is None:
+                plain.append(agg)
+                continue
+            condition = None
+            if isinstance(agg, exp.Filter):
+                condition = agg.expression.this if isinstance(agg.expression, exp.Where) else agg.expression
+            key = (argument.sql(), condition.sql() if condition is not None else "")
+            branches.setdefault(key, {"argument": argument, "condition": condition, "aggs": []})["aggs"].append(agg)
+        specs = list(branches.values())
+
+        # 1. distinct arguments as ports, then the NULL-safe group keys
+        stream, arg_ports = self._ensure_ports(stream, [s["argument"] for s in specs],
+                                               f"EXP_{label}_DISTINCT_ARGS", "DISTINCT_ARG")
+        for spec, port in zip(specs, arg_ports):
+            spec["port"] = port
+        stream.extra = list(dict.fromkeys(stream.extra + arg_ports))
+        keys: list[str] = []
+        if group_cols:
+            types = {p.name: p.type for p in stream.node.ports}
+            stream, keys = self._compute(
+                stream, [(f"GROUP_KEY_NS{i + 1}", self._null_safe_key(p, types[p])) for i, p in enumerate(group_cols)],
+                f"EXP_{label}_GROUP_KEYS_NS")
+        sorted_by_keys = "YES" if keys else "NO"
+
+        # 2. one sort serves the main Aggregator and the first branch
+        sorted_stream = self._sorter(stream, [(k, False, None) for k in keys] + [(specs[0]["port"], False, None)],
+                                     f"SRT_{label}_GROUPS")
+
+        # 3. main Aggregator: group columns and the plain aggregates
+        in_types = {p.name: p.type for p in sorted_stream.node.ports}
+        translator = self._translator(in_types, allow_aggregates=True)
+        main = self.plan.add(P.AGGREGATOR, f"AGG_{label}", attributes={"Sorted Input": sorted_by_keys})
+        taken: set[str] = set()
+        links: list[tuple[str, str]] = []
+
+        def add(port: str, port_type: str, group_by: bool = False) -> None:
+            if port.upper() in taken:
+                return
+            taken.add(port.upper())
+            main.ports.append(Port(port, in_types[port], port_type, expression=port if group_by else None,
+                                   group_by=group_by))
+            links.append((port, port))
+
+        for k in keys:
+            add(k, P.INPUT_OUTPUT, group_by=True)
+        for p in group_cols:
+            add(p, P.INPUT_OUTPUT)          # constant within a group, so the group's value
+        rewritten_plain = [(agg, self._rewrite(agg, sorted_stream)) for agg in plain]
+        for _, r in rewritten_plain:
+            for c in r.find_all(exp.Column):
+                add(c.name, P.INPUT)
+        if not main.ports:
+            add(sorted_stream.visible_ports()[0].name, P.INPUT)
+        agg_ports: dict[str, str] = {}
+        for agg, r in rewritten_plain:
+            name = unique_port_name(f"AGG{len(agg_ports) + 1}", taken)
+            main.ports.append(Port(name, translator.type_of(r), P.OUTPUT, expression=translator.translate(r)))
+            agg_ports[agg.sql()] = name
+        self.plan.link(sorted_stream.node, main, links)
+        current = Stream(node=main, extra=[p.name for p in main.ports if p.port_type != P.INPUT])
+
+        # 4. one branch per distinct argument (and FILTER clause), joined back
+        null_to_zero: list[str] = []
+        for i, spec in enumerate(specs):
+            argument_port = spec["port"]
+            condition = self._rewrite(spec["condition"], sorted_stream) if spec["condition"] is not None else None
+            needed = keys + [argument_port] + ([c.name for c in condition.find_all(exp.Column)] if condition else [])
+            branch = Stream(node=sorted_stream.node, extra=list(dict.fromkeys(needed)))
+            if i > 0:
+                branch = self._sorter(branch, [(k, False, None) for k in keys] + [(argument_port, False, None)],
+                                      f"SRT_{label}_DISTINCT")
+            if condition is not None:
+                branch = self._passthrough(branch, P.FILTER, f"FIL_{label}_DISTINCT",
+                                           {"Filter Condition": self._translator(branch.node).translate(condition)})
+
+            dedupe = self.plan.add(P.AGGREGATOR, f"AGG_{label}_DISTINCT", attributes={"Sorted Input": "YES"})
+            for p in keys + [argument_port]:
+                dedupe.ports.append(Port(p, branch.node.port(p).type, P.INPUT_OUTPUT, expression=p, group_by=True))
+            self.plan.link(branch.node, dedupe, [(p, p) for p in keys + [argument_port]])
+
+            result = self.plan.add(P.AGGREGATOR, f"AGG_{label}_DISTINCT_RESULT",
+                                   attributes={"Sorted Input": sorted_by_keys})
+            for k in keys:
+                result.ports.append(Port(k, dedupe.port(k).type, P.INPUT_OUTPUT, expression=k, group_by=True))
+            result.ports.append(Port(argument_port, dedupe.port(argument_port).type, P.INPUT))
+            result_translator = self._translator(dedupe, allow_aggregates=True)
+            result_taken = {p.name.upper() for p in result.ports}
+            outputs: dict[str, str] = {}
+            for agg in spec["aggs"]:
+                inner = agg.this if isinstance(agg, exp.Filter) else agg
+                over_distinct_rows = type(inner)(this=_port_ref(argument_port))
+                name = unique_port_name(f"DISTINCT_{type(inner).__name__.upper()}", result_taken)
+                result.ports.append(Port(name, result_translator.type_of(over_distinct_rows), P.OUTPUT,
+                                         expression=result_translator.translate(over_distinct_rows)))
+                outputs[agg.sql()] = name
+                if isinstance(inner, exp.Count) and condition is not None:
+                    null_to_zero.append(agg.sql())   # groups the FILTER removed entirely
+            self.plan.link(dedupe, result, [(p.name, p.name) for p in result.ports if p.port_type != P.OUTPUT])
+
+            master = Stream(node=result, extra=[p.name for p in result.ports if p.port_type != P.INPUT])
+            detail_keys, master_keys = keys, keys
+            if not keys:     # one row on each side: join on a constant
+                current, detail_keys = self._compute(current, [("JOIN_KEY", ("1", dt.INTEGER))],
+                                                     f"EXP_{label}_JOIN_KEY")
+                master, master_keys = self._compute(master, [("JOIN_KEY", ("1", dt.INTEGER))],
+                                                    f"EXP_{label}_JOIN_KEY")
+            current, renamed = self._sorted_join(current, master, detail_keys, master_keys, f"JNR_{label}_DISTINCT")
+            for sql, port in outputs.items():
+                agg_ports[sql] = renamed[port]
+
+        if null_to_zero:
+            current, names = self._compute(
+                current, [(f"{agg_ports[s]}_OR_ZERO", (f"IIF(ISNULL({agg_ports[s]}), 0, {agg_ports[s]})", dt.BIGINT))
+                          for s in null_to_zero], f"EXP_{label}_DISTINCT_COUNTS")
+            for s, name in zip(null_to_zero, names):
+                agg_ports[s] = name
+
+        post = Stream(node=current.node, grouped=True)
+        for (alias, column), port in stream.cols.items():
+            if port in group_cols:
+                post.cols[(alias, column)] = port
+        for sql, port in group_by_sql.items():
+            post.exprs[sql] = port
+        post.exprs.update(agg_ports)
+        return post
+
+    def _sorted_join(self, detail: Stream, master: Stream, detail_keys: list[str], master_keys: list[str],
+                     name: str) -> tuple[Stream, dict[str, str]]:
+        """Sorted-input Joiner keeping every detail row (Master Outer Join keeps
+        the detail order, so Joiners can be chained).  Keys are in sort order."""
+        node = self.plan.add(P.JOINER, name, attributes={"Join Type": "Master Outer Join", "Sorted Input": "YES"})
+        taken: set[str] = set()
+        maps: list[dict[str, str]] = []
+        for side, port_type in ((detail, P.INPUT_OUTPUT), (master, P.MASTER)):
+            mapping = {}
+            for p in side.visible_ports():
+                mapping[p.name] = unique_port_name(p.name, taken)
+                node.ports.append(Port(mapping[p.name], p.type, port_type))
+            self.plan.link(side.node, node, list(mapping.items()))
+            maps.append(mapping)
+        node.attributes["Join Condition"] = " AND ".join(
+            f"{maps[1][m]} = {maps[0][d]}" for d, m in zip(detail_keys, master_keys))
+        carried = list(maps[0].values()) + [v for k, v in maps[1].items() if k not in master_keys]
+        return Stream(node=node, extra=carried), maps[1]
 
     # ------------------------------------------------------------------
     # Window functions
@@ -1224,11 +1425,8 @@ class MappingCompiler:
             stream = Stream(node=result.node, extra=[p for _, p in result.columns])
             items = []
             for _, port in result.columns:
-                t = result.node.port(port).type
-                text = port if t.is_string else (f"TO_CHAR({port}, 'YYYY-MM-DD HH24:MI:SS.NS')" if t.is_temporal
-                                                  else f"TO_CHAR({port})")
                 # NULLs compare equal in set operations; give them a key that matches.
-                items.append((f"SET_KEY{len(items) + 1}", (f"IIF(ISNULL({port}), '~', '#' || {text})", dt.string(t.precision + 40))))
+                items.append((f"SET_KEY{len(items) + 1}", self._null_safe_key(port, result.node.port(port).type)))
             if flag:
                 items.append(("MATCHED", ("1", dt.INTEGER)))
             return self._compute(stream, items, f"EXP_{label}_{side}_SET_KEYS")

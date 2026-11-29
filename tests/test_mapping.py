@@ -246,9 +246,9 @@ class Aggregation(unittest.TestCase):
         with self.assertRaises(InvalidSqlError):
             build("SELECT o.ORDER_ID, o.ORDER_DATE, COUNT(*) AS CNT FROM STG_ORDERS o GROUP BY o.ORDER_ID")
 
-    def test_count_distinct_is_rejected(self):
+    def test_distinct_over_several_columns_is_rejected(self):
         with self.assertRaises(UnsupportedSqlError):
-            build("SELECT COUNT(DISTINCT o.ORDER_ID) AS CNT FROM STG_ORDERS o")
+            build("SELECT COUNT(DISTINCT o.ORDER_ID, o.ORDER_DATE) AS CNT FROM STG_ORDERS o")
 
     def test_conditional_aggregate_and_percentile(self):
         m = build("SELECT COUNT(*) FILTER (WHERE o.ORDER_AMOUNT > 1) AS CNT, "
@@ -262,6 +262,90 @@ class Aggregation(unittest.TestCase):
         self.assertEqual([f.get("NAME") for f in agg.findall("TRANSFORMFIELD")], ["ORDER_STATUS"])
         for sq in m.transformations("Source Qualifier"):
             self.assertEqual(m.attr(sq, "Select Distinct"), "NO")
+
+
+class DistinctAggregates(unittest.TestCase):
+    """COUNT/SUM/AVG(DISTINCT ...): branches of one sorted pipeline joined back."""
+
+    SQL = ("SELECT p.ORDER_STATUS, COUNT(DISTINCT p.ORDER_ID) AS CNT, COUNT(*) AS RN, "
+           "SUM(p.ORDER_ID) AS TOTAL FROM STG_PRINTS p GROUP BY p.ORDER_STATUS")
+
+    def test_single_pipeline_shape(self):
+        m = build(self.SQL)
+        self.assertEqual(len(m.transformations("Source Qualifier")), 1)        # data is read once
+        sorter = m.one("Sorter")
+        self.assertEqual([n for n, f in m.ports(sorter).items() if f.get("ISSORTKEY") == "YES"],
+                         ["GROUP_KEY_NS1", "ORDER_ID"])
+        self.assertIn("IIF(ISNULL(ORDER_STATUS), '~', '#' || ORDER_STATUS)", m.expressions())
+        aggs = {t.get("NAME"): t for t in m.transformations("Aggregator")}
+        self.assertEqual(set(aggs), {"AGG_ORDERS_OUT", "AGG_ORDERS_OUT_DISTINCT", "AGG_ORDERS_OUT_DISTINCT_RESULT"})
+        for agg in aggs.values():
+            self.assertEqual(m.attr(agg, "Sorted Input"), "YES")
+        main = m.ports(aggs["AGG_ORDERS_OUT"])
+        self.assertEqual(main["GROUP_KEY_NS1"].get("EXPRESSIONTYPE"), "GROUPBY")
+        self.assertIsNone(main["ORDER_STATUS"].get("EXPRESSIONTYPE"))           # carried, not grouped
+        dedupe = m.ports(aggs["AGG_ORDERS_OUT_DISTINCT"])
+        self.assertEqual([n for n, f in dedupe.items() if f.get("EXPRESSIONTYPE") == "GROUPBY"],
+                         ["GROUP_KEY_NS1", "ORDER_ID"])
+        self.assertEqual(m.ports(aggs["AGG_ORDERS_OUT_DISTINCT_RESULT"])["DISTINCT_COUNT"].get("EXPRESSION"),
+                         "COUNT(ORDER_ID)")
+        joiner = m.one("Joiner")
+        self.assertEqual((m.attr(joiner, "Sorted Input"), m.attr(joiner, "Join Type"), m.attr(joiner, "Join Condition")),
+                         ("YES", "Master Outer Join", "GROUP_KEY_NS11 = GROUP_KEY_NS1"))
+
+    def test_outputs_reach_the_target(self):
+        m = build(self.SQL)
+        fed = {to for _, _, to in m.connectors_to("ORDERS_OUT")}
+        self.assertEqual(fed, {"ORDER_STATUS", "CNT", "RN", "TOTAL"})
+
+    def test_validator_rejects_an_unsorted_branch_join(self):
+        m = build(self.SQL)
+        broken = m.xml.replace('<TABLEATTRIBUTE NAME="Sorted Input" VALUE="YES"/>',
+                               '<TABLEATTRIBUTE NAME="Sorted Input" VALUE="NO"/>')
+        problems = validate_mapping_xml(broken, REGISTRY)
+        self.assertTrue(any("same pipeline" in p for p in problems), problems)
+
+    def test_several_distinct_arguments_and_expressions(self):
+        m = build("SELECT o.ORDER_DATE, SUM(o.ORDER_AMOUNT) / COUNT(DISTINCT o.ORDER_ID) AS TOTAL, "
+                  "AVG(DISTINCT o.ORDER_AMOUNT) AS PREV_AMOUNT, SUM(DISTINCT o.ORDER_AMOUNT) AS ORDER_AMOUNT "
+                  "FROM STG_ORDERS o GROUP BY o.ORDER_DATE HAVING COUNT(DISTINCT o.ORDER_ID) > 1")
+        self.assertEqual(len(m.transformations("Joiner")), 2)       # one branch per distinct argument
+        self.assertEqual(len(m.transformations("Sorter")), 2)       # the second branch re-sorts
+        self.assertEqual(len(m.transformations("Source Qualifier")), 1)
+        result_ports = [m.ports(t) for t in m.transformations("Aggregator") if "DISTINCT_RESULT" in t.get("NAME")]
+        expressions = sorted(f.get("EXPRESSION") for ports in result_ports for f in ports.values()
+                             if f.get("PORTTYPE") == "OUTPUT")
+        self.assertEqual(expressions, ["AVG(ORDER_AMOUNT)", "COUNT(ORDER_ID)", "SUM(ORDER_AMOUNT)"])
+        self.assertIn("AGG1 / DISTINCT_COUNT", m.expressions())       # combined after the joins
+        self.assertEqual(m.attr(m.one("Filter"), "Filter Condition"), "DISTINCT_COUNT > 1")
+
+    def test_no_group_by_joins_on_a_constant(self):
+        m = build("SELECT COUNT(DISTINCT o.ORDER_ID) AS CNT, COUNT(*) AS RN FROM STG_ORDERS o")
+        joiner = m.one("Joiner")
+        self.assertEqual(m.attr(joiner, "Join Condition"), "JOIN_KEY1 = JOIN_KEY")
+        self.assertEqual(m.attr(m.one("Sorter"), "Null Treated Low"), "YES")
+
+    def test_filter_clause_and_count_of_filtered_out_groups(self):
+        m = build("SELECT p.ORDER_STATUS, COUNT(DISTINCT p.ORDER_ID) FILTER (WHERE p.ORDER_ID > 10) AS CNT "
+                  "FROM STG_PRINTS p GROUP BY p.ORDER_STATUS")
+        self.assertEqual(m.attr(m.one("Filter"), "Filter Condition"), "ORDER_ID > 10")
+        self.assertIn("IIF(ISNULL(DISTINCT_COUNT), 0, DISTINCT_COUNT)", m.expressions())
+
+    def test_expression_argument_and_group_key(self):
+        m = build("SELECT YEAR(o.ORDER_DATE) AS RN, COUNT(DISTINCT UPPER(CAST(o.ORDER_ID AS VARCHAR(20)))) AS CNT "
+                  "FROM STG_ORDERS o GROUP BY YEAR(o.ORDER_DATE)")
+        self.assertIn("UPPER(TO_CHAR(ORDER_ID))", m.expressions())
+        self.assertIn("IIF(ISNULL(GROUP_KEY1), '~', '#' || TO_CHAR(GROUP_KEY1))", m.expressions())
+
+    def test_min_max_distinct_need_no_branch(self):
+        m = build("SELECT MAX(DISTINCT o.ORDER_AMOUNT) AS TOTAL FROM STG_ORDERS o")
+        self.assertEqual(m.transformations("Joiner"), [])
+        self.assertIn("MAX(ORDER_AMOUNT)", m.expressions())
+
+    def test_ungrouped_column_is_still_rejected(self):
+        with self.assertRaises(InvalidSqlError):
+            build("SELECT o.ORDER_ID, o.ORDER_DATE, COUNT(DISTINCT o.ORDER_AMOUNT) AS CNT "
+                  "FROM STG_ORDERS o GROUP BY o.ORDER_ID")
 
 
 class Clauses(unittest.TestCase):

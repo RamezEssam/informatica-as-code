@@ -411,6 +411,8 @@ class ExpressionTranslator:
         if name is None:
             raise UnsupportedSqlError(f"Aggregate function {type(e).__name__.upper()} is not supported: {e.sql()}")
         argument = e.this
+        if isinstance(e, (exp.Min, exp.Max)) and isinstance(argument, exp.Distinct) and len(argument.expressions) == 1:
+            argument = argument.expressions[0]   # MIN/MAX(DISTINCT x) = MIN/MAX(x)
         if isinstance(e, exp.Count) and argument is None:
             argument = exp.Star()
         if isinstance(e, (exp.Min, exp.Max)) and e.expressions:
