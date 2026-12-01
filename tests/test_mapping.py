@@ -619,8 +619,8 @@ class Dialects(unittest.TestCase):
         self.assertIn("ORDER_STATUS || 'x'", build("SELECT p.ORDER_STATUS || 'x' AS LABEL FROM STG_PRINTS p",
                                                    dialect="oracle").expressions())
         m = build("SELECT CONCAT_WS('-', p.ORDER_STATUS, 'x') AS LABEL FROM STG_PRINTS p", dialect="tsql")
-        self.assertIn("SUBSTR(IIF(ISNULL(ORDER_STATUS), '', '-' || ORDER_STATUS) || "
-                      "IIF(ISNULL('x'), '', '-' || 'x'), 2)", m.expressions())
+        self.assertIn("SUBSTR(IIF(ISNULL(ORDER_STATUS), '', '-' || ORDER_STATUS) || '-' || 'x', 2)",
+                      m.expressions())
 
     def test_tsql_like_character_classes(self):
         m = build("SELECT d.LABEL FROM (SELECT CAST(o.ORDER_ID AS VARCHAR(20)) AS LABEL FROM STG_ORDERS o) d "
@@ -659,6 +659,89 @@ class Dialects(unittest.TestCase):
         with self.assertRaises(UnsupportedSqlError):
             build("SELECT CAST(p.MIN_UNIT_AREA AS INT) AS total_units FROM dm_property p",
                   target="PROPERTY_ANALYTICS", dialect="postgres")
+
+
+class TsqlFunctions(unittest.TestCase):
+    def expression(self, select: str, target_column: str) -> str:
+        m = build(f"SELECT {select} AS {target_column} FROM STG_ORDERS o", dialect="tsql")
+        return m.expressions()[-1]
+
+    def test_concat_converts_integers_to_text(self):
+        self.assertEqual(self.expression("CONCAT('#', o.ORDER_ID)", "LABEL"),
+                         "'#' || IIF(ISNULL(ORDER_ID), '', TO_CHAR(ORDER_ID))")
+        self.assertEqual(self.expression("CONCAT('#', 7)", "LABEL"), "'#' || '7'")
+
+    def test_concat_of_decimals_and_dates_is_rejected(self):
+        for item in ("o.ORDER_AMOUNT", "o.ORDER_DATE"):
+            with self.subTest(item=item), self.assertRaises(UnsupportedSqlError):
+                self.expression(f"CONCAT('#', {item})", "LABEL")
+
+    def test_convert_without_style_is_a_cast(self):
+        self.assertEqual(self.expression("CONVERT(DATE, o.ORDER_DATE)", "ORDER_DATE"), "TRUNC(ORDER_DATE_IN)")
+        self.assertEqual(self.expression("CONVERT(INT, o.ORDER_AMOUNT)", "CNT"), "TO_INTEGER(ORDER_AMOUNT, TRUE)")
+        self.assertEqual(self.expression("TRY_CONVERT(INT, o.ORDER_AMOUNT)", "CNT"), "TO_INTEGER(ORDER_AMOUNT, TRUE)")
+
+    def test_convert_date_to_text_with_style(self):
+        self.assertEqual(self.expression("CONVERT(VARCHAR(8), o.ORDER_DATE, 112)", "LABEL"),
+                         "TO_CHAR(ORDER_DATE, 'YYYYMMDD')")
+        self.assertEqual(self.expression("CONVERT(VARCHAR(10), o.ORDER_DATE, 120)", "LABEL"),
+                         "SUBSTR(TO_CHAR(ORDER_DATE, 'YYYY-MM-DD HH24:MI:SS'), 1, 10)")
+        self.assertEqual(self.expression("CONVERT(VARCHAR(10), o.ORDER_DATE, 103)", "LABEL"),
+                         "TO_CHAR(ORDER_DATE, 'DD/MM/YYYY')")
+
+    def test_convert_text_to_date_with_style(self):
+        m = build("SELECT CONVERT(DATE, p.ORDER_STATUS, 103) AS ORDER_DATE FROM STG_PRINTS p", dialect="tsql")
+        self.assertIn("TRUNC(TO_DATE(ORDER_STATUS, 'DD/MM/YYYY'))", m.expressions())
+        m = build("SELECT CONVERT(DATETIME, '2026-01-31 10:00:00', 120) AS ORDER_DATE FROM STG_PRINTS p",
+                  dialect="tsql")
+        self.assertIn("TO_DATE('2026-01-31 10:00:00', 'YYYY-MM-DD HH24:MI:SS')", m.expressions())
+
+    def test_unsupported_conversions(self):
+        cases = [
+            "SELECT CONVERT(VARCHAR(30), o.ORDER_DATE, 121) AS LABEL FROM STG_ORDERS o",     # precision varies
+            "SELECT CONVERT(VARCHAR(30), o.ORDER_AMOUNT, 1) AS LABEL FROM STG_ORDERS o",     # money style
+            "SELECT CAST(o.ORDER_DATE AS VARCHAR(30)) AS LABEL FROM STG_ORDERS o",           # 'Jan  1 2026 ...'
+            "SELECT CONVERT(DATE, p.ORDER_STATUS) AS ORDER_DATE FROM STG_PRINTS p",          # format unknown
+            "SELECT TRY_CONVERT(DATE, p.ORDER_STATUS, 103) AS ORDER_DATE FROM STG_PRINTS p",
+        ]
+        for sql in cases:
+            with self.subTest(sql=sql), self.assertRaises(UnsupportedSqlError):
+                build(sql, dialect="tsql")
+
+    def test_week_and_quarter(self):
+        self.assertEqual(self.expression("DATEADD(week, 2, o.ORDER_DATE)", "ORDER_DATE"),
+                         "ADD_TO_DATE(ORDER_DATE_IN, 'DD', 7 * 2)")
+        self.assertEqual(self.expression("DATEADD(qq, -1, o.ORDER_DATE)", "ORDER_DATE"),
+                         "ADD_TO_DATE(ORDER_DATE_IN, 'MM', 3 * -1)")
+        self.assertEqual(self.expression("DATEPART(quarter, o.ORDER_DATE)", "CNT"),
+                         "(TRUNC((GET_DATE_PART(ORDER_DATE, 'MM') - 1) / 3) + 1)")
+        self.assertEqual(self.expression("DATEDIFF(quarter, o.ORDER_DATE, '2026-12-31')", "CNT"),
+                         "((GET_DATE_PART(TO_DATE('2026-12-31', 'YYYY-MM-DD'), 'YYYY') - GET_DATE_PART(ORDER_DATE, "
+                         "'YYYY')) * 4 + TRUNC((GET_DATE_PART(TO_DATE('2026-12-31', 'YYYY-MM-DD'), 'MM') - 1) / 3) - "
+                         "TRUNC((GET_DATE_PART(ORDER_DATE, 'MM') - 1) / 3))")
+        self.assertEqual(self.expression("DATEDIFF(week, o.ORDER_DATE, GETDATE())", "CNT"),
+                         "TO_BIGINT(FLOOR(DATE_DIFF(TRUNC(SYSDATE, 'DD'), TO_DATE('1900-01-07', 'YYYY-MM-DD'), 'DD') "
+                         "/ 7) - FLOOR(DATE_DIFF(TRUNC(ORDER_DATE, 'DD'), TO_DATE('1900-01-07', 'YYYY-MM-DD'), 'DD') "
+                         "/ 7))")
+
+    def test_week_boundaries_are_rejected_outside_tsql(self):
+        with self.assertRaises(UnsupportedSqlError):
+            build("SELECT DATEDIFF(week, o.ORDER_DATE, o.ORDER_DATE) AS CNT FROM STG_ORDERS o", dialect="snowflake")
+        with self.assertRaises(UnsupportedSqlError):
+            build("SELECT DATEPART(week, o.ORDER_DATE) AS CNT FROM STG_ORDERS o", dialect="tsql")
+
+    def test_eomonth(self):
+        self.assertEqual(self.expression("EOMONTH(o.ORDER_DATE)", "ORDER_DATE"), "TRUNC(LAST_DAY(TRUNC(ORDER_DATE_IN)))")
+        self.assertEqual(self.expression("EOMONTH(o.ORDER_DATE, 1)", "ORDER_DATE"),
+                         "TRUNC(LAST_DAY(ADD_TO_DATE(TRUNC(ORDER_DATE_IN), 'MM', 1)))")
+
+    def test_datefromparts(self):
+        self.assertEqual(self.expression("DATEFROMPARTS(2026, 2, 28)", "ORDER_DATE"),
+                         "TO_DATE('2026-02-28', 'YYYY-MM-DD')")
+        self.assertEqual(self.expression("DATEFROMPARTS(YEAR(o.ORDER_DATE), 1, 1)", "ORDER_DATE"),
+                         "IIF(ISNULL(GET_DATE_PART(TRUNC(ORDER_DATE_IN), 'YYYY')), NULL, SET_DATE_PART(SET_DATE_PART("
+                         "SET_DATE_PART(TO_DATE('2000-01-01', 'YYYY-MM-DD'), 'YYYY', GET_DATE_PART(TRUNC(ORDER_DATE_IN), "
+                         "'YYYY')), 'MM', 1), 'DD', 1))")
 
 
 class NullOrdering(unittest.TestCase):

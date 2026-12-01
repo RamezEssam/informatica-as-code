@@ -39,6 +39,30 @@ python main.py query.sql --sources sources.sql --targets targets.sql --target PR
 
 Select items are matched to target columns by name (case-insensitive).
 
+## Dialects
+
+Any dialect sqlglot reads can be parsed. Semantics that differ between databases are handled and tested for
+`tsql` (SQL Server), `oracle`, `postgres` and `snowflake`, and for standard SQL when `--dialect` is omitted.
+MySQL, Spark/Databricks, Hive, DuckDB and BigQuery get some of their rules but are not tested.
+
+SQL Server functions and syntax that translate:
+
+* dates: `DATEADD`, `DATEDIFF` / `DATEDIFF_BIG` and `DATEPART` with year, quarter, month, day, hour, minute or
+  second (`DATEADD` and `DATEDIFF` also with week), `YEAR` / `MONTH` / `DAY`, `EOMONTH`, `DATEFROMPARTS`,
+  `GETDATE()` / `SYSDATETIME()`;
+* conversions: `CAST`, `CONVERT` and `TRY_CONVERT` (date ⇄ text with styles 1-5, 8, 10-12, 20, 23, 101-105,
+  108, 110-112, 120), `TRY_CAST` from numbers;
+* text: `LEN`, `CHARINDEX`, `SUBSTRING`, `LEFT`, `RIGHT`, `UPPER`, `LOWER`, `LTRIM`, `RTRIM`, `TRIM`, `REPLACE`,
+  `CONCAT`, `CONCAT_WS`, `+`, `LIKE` with `[...]` classes;
+* `ISNULL`, `COALESCE`, `NULLIF`, `IIF`, `CASE`, `ROUND`, `ABS`, `CEILING`, `FLOOR`, `POWER`, `SQRT`, `%`;
+* `TOP`, `OFFSET ... FETCH`, `[bracketed]` names, `dbo.` prefixes, table hints such as `WITH (NOLOCK)`.
+
+`DATEDIFF` counts boundaries crossed, as SQL Server does (`DATEDIFF(week, ...)` counts Sundays, whatever
+`DATEFIRST` is). Not supported: `DATEPART(week / weekday)` (they depend on `DATEFIRST`), `FORMAT`, `DATENAME`,
+`CAST` / `CONVERT` of a date to text without a style, `CONVERT` style 121 and the money/float styles,
+`CONCAT` of a decimal or date without an explicit conversion, `PATINDEX`, `REPLICATE`, `REVERSE`, `STUFF`,
+`NEWID`, `GETUTCDATE`, `STRING_AGG` and `CROSS APPLY`.
+
 ## What each SQL construct becomes
 
 | SQL | Mapping |

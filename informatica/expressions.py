@@ -36,7 +36,27 @@ _DATE_UNITS = {
     "HOUR": "HH", "HOURS": "HH", "HH": "HH",
     "MINUTE": "MI", "MINUTES": "MI", "MI": "MI", "N": "MI",
     "SECOND": "SS", "SECONDS": "SS", "SS": "SS", "S": "SS",
+    # no Informatica format: handled case by case
+    "WEEK": "WEEK", "WEEKS": "WEEK", "WK": "WEEK", "WW": "WEEK",
+    "QUARTER": "QUARTER", "QUARTERS": "QUARTER", "QQ": "QUARTER", "Q": "QUARTER",
 }
+
+# T-SQL CONVERT styles between dates and text: Informatica format and text length.
+_TSQL_DATE_STYLES: dict[int, tuple[str, int]] = {
+    1: ("MM/DD/YY", 8), 101: ("MM/DD/YYYY", 10),
+    2: ("YY.MM.DD", 8), 102: ("YYYY.MM.DD", 10),
+    3: ("DD/MM/YY", 8), 103: ("DD/MM/YYYY", 10),
+    4: ("DD.MM.YY", 8), 104: ("DD.MM.YYYY", 10),
+    5: ("DD-MM-YY", 8), 105: ("DD-MM-YYYY", 10),
+    10: ("MM-DD-YY", 8), 110: ("MM-DD-YYYY", 10),
+    11: ("YY/MM/DD", 8), 111: ("YYYY/MM/DD", 10),
+    12: ("YYMMDD", 6), 112: ("YYYYMMDD", 8),
+    23: ("YYYY-MM-DD", 10),
+    20: ("YYYY-MM-DD HH24:MI:SS", 19), 120: ("YYYY-MM-DD HH24:MI:SS", 19),
+    8: ("HH24:MI:SS", 8), 108: ("HH24:MI:SS", 8),
+}
+# A Sunday: T-SQL DATEDIFF(week, ...) counts Saturday-to-Sunday boundaries, whatever DATEFIRST is.
+_SUNDAY = "TO_DATE('1900-01-07', 'YYYY-MM-DD')"
 
 # Functions users may write directly in the SQL because they mean the same in
 # Informatica (sqlglot leaves unknown functions as exp.Anonymous).
@@ -208,14 +228,16 @@ class ExpressionTranslator:
     def _func(self, name: str, *items) -> tuple[str, int]:
         return f"{name}({self._args(*items)})", _ATOM
 
-    def _unit(self, unit: exp.Expression | None, default: str = "DD") -> str:
+    def _unit(self, unit: exp.Expression | None, default: str = "DD", special: tuple[str, ...] = ()) -> str:
+        """Informatica date format for a SQL date part.  WEEK and QUARTER have
+        none; they are returned as is only to callers listing them in `special`."""
         if unit is None:
             return default
         name = unit.name.upper() if isinstance(unit, exp.Expression) else str(unit).upper()
-        try:
-            return _DATE_UNITS[name]
-        except KeyError:
-            raise UnsupportedSqlError(f"Unsupported date part '{name}'") from None
+        code = _DATE_UNITS.get(name)
+        if code is None or (code in ("WEEK", "QUARTER") and code not in special):
+            raise UnsupportedSqlError(f"Unsupported date part '{name}' here")
+        return code
 
     def _coerce_to_date(self, e: exp.Expression) -> str:
         """Render `e` for comparison with a date/time value."""
@@ -424,23 +446,41 @@ class ExpressionTranslator:
             if type(e) is cls:
                 return f"GET_DATE_PART({self.translate(e.this)}, '{part}')", _ATOM
         if isinstance(e, exp.Extract):
-            return f"GET_DATE_PART({self.translate(e.expression)}, '{self._unit(e.this)}')", _ATOM
-        if isinstance(e, (exp.DateAdd, exp.TsOrDsAdd, exp.TimestampAdd, exp.DatetimeAdd)):
-            return f"ADD_TO_DATE({self.translate(e.this)}, '{self._unit(e.args.get('unit'))}', {self.translate(e.expression)})", _ATOM
-        if isinstance(e, (exp.DateSub, exp.TimestampSub, exp.DatetimeSub)):
-            return f"ADD_TO_DATE({self.translate(e.this)}, '{self._unit(e.args.get('unit'))}', -{self._wrap(e.expression, _UNARY)})", _ATOM
+            unit = self._unit(e.this, special=("QUARTER",))
+            if unit == "QUARTER":
+                return f"({self._quarter(self.translate(e.expression))} + 1)", _ATOM
+            return f"GET_DATE_PART({self.translate(e.expression)}, '{unit}')", _ATOM
+        if isinstance(e, (exp.DateAdd, exp.TsOrDsAdd, exp.TimestampAdd, exp.DatetimeAdd,
+                          exp.DateSub, exp.TimestampSub, exp.DatetimeSub)):
+            return self._date_add(e)
         if isinstance(e, exp.DateDiff):
             return self._date_diff_boundaries(e)
         if isinstance(e, (exp.TimestampDiff, exp.DatetimeDiff)):
             return self._date_diff_elapsed(e)
         if isinstance(e, (exp.DateTrunc, exp.TimestampTrunc, exp.DatetimeTrunc)):
+            unit = self._unit(e.args.get("unit"), special=("QUARTER",))
+            value = self.translate(e.this)
+            if unit == "QUARTER":
+                return (f"ADD_TO_DATE(TRUNC({value}, 'MM'), 'MM', "
+                        f"-MOD(GET_DATE_PART({value}, 'MM') - 1, 3))"), _ATOM
+            return f"TRUNC({value}, '{unit}')", _ATOM
+        if isinstance(e, exp.LastDay):
             unit = e.args.get("unit")
-            return f"TRUNC({self.translate(e.this)}, '{self._unit(unit)}')", _ATOM
+            if unit is not None and self._unit(unit) != "MM":
+                raise UnsupportedSqlError(f"LAST_DAY is only supported for months: {e.sql()}")
+            value = f"LAST_DAY({self._date_operand(e.this, e)})"
+            # Oracle keeps the time of day; EOMONTH and the others return a date.
+            return (value if self.dialect == "oracle" else f"TRUNC({value})"), _ATOM
+        if isinstance(e, exp.DateFromParts):
+            return self._date_from_parts(e)
+        if isinstance(e, exp.Convert):
+            return self._convert(e)
         if isinstance(e, (exp.TimeStrToTime, exp.TsOrDsToDate, exp.TsOrDsToTimestamp, exp.TsOrDsToDatetime)):
             # Implicit text-to-date conversions sqlglot inserts (e.g. T-SQL DATEDIFF arguments).
             source = self._type(e.this) or dt.STRING_DEFAULT
             if source.is_temporal:
-                return self._t(e.this)
+                return (f"TRUNC({self.translate(e.this)})", _ATOM) if isinstance(e, exp.TsOrDsToDate) \
+                    else self._t(e.this)
             if isinstance(e.this, exp.Literal) and e.this.is_string:
                 literal, fmt = _date_format_for(e.this.this)
                 return f"TO_DATE({string_literal(literal)}, '{fmt}')", _ATOM
@@ -535,17 +575,31 @@ class ExpressionTranslator:
             items = [i for i in items if not isinstance(i, exp.Null)] or [exp.Literal.string("")]
         elif nulls == "propagate" and any(isinstance(i, exp.Null) for i in items):
             return "NULL", _ATOM
-        parts = [self._wrap(i, _CONCAT + 1) for i in items]
+        parts = [self._as_text(i) for i in items]
         if nulls == "empty":
             parts = [p if isinstance(i, exp.Literal) else f"IIF(ISNULL({self.translate(i)}), '', {p})"
                      for i, p in zip(items, parts)]
         text = " || ".join(parts)
         if nulls == "propagate":
-            nullable = [self.translate(i) for i in items if not (isinstance(i, exp.Literal) and i.is_string)]
+            nullable = [self.translate(i) for i in items if not isinstance(i, exp.Literal)]
             if nullable:
                 checks = " OR ".join(f"ISNULL({n})" for n in nullable)
                 return f"IIF({checks}, NULL, {text})", _ATOM
         return text, _CONCAT
+
+    def _as_text(self, e: exp.Expression) -> str:
+        """`e` as a concatenation operand.  Integers convert to text the same
+        way everywhere; for other values the database's text format (scale,
+        exponent, date format) decides, so they must be converted explicitly."""
+        if isinstance(e, exp.Literal) and not e.is_string:
+            return string_literal(number_literal(e.this))
+        t = self._type(e)
+        if t is None or t.is_string:
+            return self._wrap(e, _CONCAT + 1)
+        if t.is_integral:
+            return f"TO_CHAR({self.translate(e)})"
+        raise UnsupportedSqlError(f"Concatenating a {t.datatype} value converts it to text in a database-specific "
+                                  f"format; convert it explicitly first (CAST or TO_CHAR): {e.sql()}")
 
     def _concat_ws(self, e: exp.ConcatWs) -> tuple[str, int]:
         separator, *items = e.expressions
@@ -559,7 +613,11 @@ class ExpressionTranslator:
         # NULL arguments are skipped: prefix every present value with the
         # separator, then drop the leading separator.
         sep = string_literal(separator.this)
-        pieces = [f"IIF(ISNULL({self.translate(i)}), '', {sep} || {self._wrap(i, _CONCAT + 1)})" for i in items]
+        pieces = [f"{sep} || {self._as_text(i)}" if isinstance(i, exp.Literal) else
+                  f"IIF(ISNULL({self.translate(i)}), '', {sep} || {self._as_text(i)})"
+                  for i in items if not isinstance(i, exp.Null)]
+        if not pieces:
+            return "''", _ATOM
         return f"SUBSTR({' || '.join(pieces)}, {len(separator.this) + 1})", _ATOM
 
     def _date_operand(self, e: exp.Expression, whole: exp.Expression) -> str:
@@ -575,12 +633,24 @@ class ExpressionTranslator:
         (DATEDIFF(day, '23:00', '01:00 next day') = 1).  Informatica's
         DATE_DIFF returns the fractional difference instead, so both dates are
         truncated to the unit first."""
-        unit = self._unit(e.args.get("unit"))
+        unit = self._unit(e.args.get("unit"), special=("WEEK", "QUARTER"))
         end, start = self._date_operand(e.this, e), self._date_operand(e.expression, e)
 
         def part(value: str, p: str) -> str:
             return f"GET_DATE_PART({value}, '{p}')"
 
+        if unit == "QUARTER":
+            return (f"(({part(end, 'YYYY')} - {part(start, 'YYYY')}) * 4 + "
+                    f"{self._quarter(end)} - {self._quarter(start)})"), _ATOM
+        if unit == "WEEK":
+            if self.dialect != "tsql":
+                raise UnsupportedSqlError(f"Week boundaries depend on the database's first day of the week: "
+                                          f"{e.sql()}")
+
+            def week(value: str) -> str:   # whole weeks since a Sunday
+                return f"FLOOR(DATE_DIFF(TRUNC({value}, 'DD'), {_SUNDAY}, 'DD') / 7)"
+
+            return f"TO_BIGINT({week(end)} - {week(start)})", _ATOM
         if unit == "YYYY":
             return f"({part(end, 'YYYY')} - {part(start, 'YYYY')})", _ATOM
         if unit == "MM":
@@ -593,11 +663,83 @@ class ExpressionTranslator:
 
     def _date_diff_elapsed(self, e: exp.Expression) -> tuple[str, int]:
         """TIMESTAMPDIFF(unit, start, end): whole units elapsed (truncated)."""
-        unit = self._unit(e.args.get("unit"))
+        unit = self._unit(e.args.get("unit"), special=("WEEK",))
         if unit in ("YYYY", "MM"):
             raise UnsupportedSqlError(f"Whole months/years elapsed have no exact Informatica equivalent: {e.sql()}")
         end, start = self._date_operand(e.this, e), self._date_operand(e.expression, e)
+        if unit == "WEEK":
+            return f"TO_BIGINT(DATE_DIFF({end}, {start}, 'DD') / 7, TRUE)", _ATOM
         return f"TO_BIGINT(DATE_DIFF({end}, {start}, '{unit}'), TRUE)", _ATOM
+
+    @staticmethod
+    def _quarter(value: str) -> str:
+        """0-based quarter of a date."""
+        return f"TRUNC((GET_DATE_PART({value}, 'MM') - 1) / 3)"
+
+    def _date_add(self, e: exp.Expression) -> tuple[str, int]:
+        unit = self._unit(e.args.get("unit"), special=("WEEK", "QUARTER"))
+        amount = self._wrap(e.expression, _MUL + 1)
+        if unit == "WEEK":
+            unit, amount = "DD", f"7 * {amount}"
+        elif unit == "QUARTER":
+            unit, amount = "MM", f"3 * {amount}"
+        if isinstance(e, (exp.DateSub, exp.TimestampSub, exp.DatetimeSub)):
+            amount = f"-{amount}" if amount[0] != "-" else amount[1:]
+        return f"ADD_TO_DATE({self._date_operand(e.this, e)}, '{unit}', {amount})", _ATOM
+
+    def _date_from_parts(self, e: exp.DateFromParts) -> tuple[str, int]:
+        parts = [e.args.get(k) for k in ("year", "month", "day")]
+        if any(p is None for p in parts):
+            raise UnsupportedSqlError(f"DATEFROMPARTS needs a year, a month and a day: {e.sql()}")
+        if all(isinstance(p, exp.Literal) and not p.is_string and p.this.isdigit() for p in parts):
+            y, m, d = (int(p.this) for p in parts)
+            return f"TO_DATE('{y:04d}-{m:02d}-{d:02d}', 'YYYY-MM-DD')", _ATOM
+        for p in parts:
+            t = self._type(p)
+            if t is not None and not t.is_integral:
+                raise UnsupportedSqlError(f"DATEFROMPARTS arguments must be integers: {e.sql()}")
+        year, month, day = (self.translate(p) for p in parts)
+        # Day last, so the month is set while the day is still the 1st.
+        text = (f"SET_DATE_PART(SET_DATE_PART(SET_DATE_PART(TO_DATE('2000-01-01', 'YYYY-MM-DD'), "
+                f"'YYYY', {year}), 'MM', {month}), 'DD', {day})")
+        nullable = [self.translate(p) for p in parts if not isinstance(p, exp.Literal)]
+        if nullable:
+            text = f"IIF({' OR '.join(f'ISNULL({n})' for n in nullable)}, NULL, {text})"
+        return text, _ATOM
+
+    def _convert(self, e: exp.Convert) -> tuple[str, int]:
+        """T-SQL CONVERT(type, value [, style]) / TRY_CONVERT."""
+        cast_class = exp.TryCast if e.args.get("safe") else exp.Cast
+        cast = cast_class(this=e.expression, to=e.this)
+        style_expr = e.args.get("style")
+        if style_expr is None:
+            return self._cast(cast)
+        if not (isinstance(style_expr, exp.Literal) and not style_expr.is_string and style_expr.this.isdigit()):
+            raise UnsupportedSqlError(f"CONVERT needs a literal style number: {e.sql()}")
+        style = int(style_expr.this)
+        if style == 0:
+            return self._cast(cast)
+        target = dt.from_sqlglot(e.this)
+        source = self._type(e.expression) or dt.STRING_DEFAULT
+        if style not in _TSQL_DATE_STYLES or not (
+                (source.is_temporal and target.is_string) or (source.is_string and target.is_temporal)):
+            raise UnsupportedSqlError(f"CONVERT style {style} is not supported here (supported: date <-> text "
+                                      f"styles {sorted(_TSQL_DATE_STYLES)}): {e.sql()}")
+        fmt, width = _TSQL_DATE_STYLES[style]
+        value = self.translate(e.expression)
+        if source.is_temporal:
+            text = f"TO_CHAR({value}, '{fmt}')"
+            if target.precision < width:      # VARCHAR(n) shorter than the text: cut, as SQL Server does
+                text = f"SUBSTR({text}, 1, {target.precision})"
+            return text, _ATOM
+        if isinstance(e.expression, exp.Literal):
+            text = f"TO_DATE({string_literal(e.expression.this)}, '{fmt}')"
+        elif e.args.get("safe"):
+            raise UnsupportedSqlError(f"TRY_CONVERT from text has no exact Informatica equivalent: {e.sql()}")
+        else:
+            text = f"TO_DATE({value}, '{fmt}')"
+        to_name = e.this.this.name.upper() if isinstance(e.this.this, exp.DataType.Type) else ""
+        return (f"TRUNC({text})" if to_name == "DATE" else text), _ATOM
 
     def _percentile(self, e: exp.WithinGroup) -> tuple[str, int]:
         inner = e.this
@@ -663,8 +805,12 @@ class ExpressionTranslator:
             raise UnsupportedSqlError(f"Cannot cast a {source.datatype} to a date: {e.sql()}")
         if target.is_string:
             if source.is_temporal:
-                fmt = "YYYY-MM-DD" if source == dt.DATETIME and to_name == "DATE" else "YYYY-MM-DD HH24:MI:SS"
-                return f"TO_CHAR({value}, '{fmt}')", _ATOM
+                if self.dialect == "tsql":
+                    # SQL Server's default text form depends on the column type ('Jan  1 2026 12:00AM' for
+                    # datetime, '2026-01-01' for date), which the port type does not tell apart.
+                    raise UnsupportedSqlError(f"Converting a date to text needs an explicit format; use "
+                                              f"CONVERT(VARCHAR(n), <date>, <style>): {e.sql()}")
+                return f"TO_CHAR({value}, 'YYYY-MM-DD HH24:MI:SS')", _ATOM
             if source.is_string:
                 return (f"SUBSTR({value}, 1, {target.precision})", _ATOM) if target.precision < source.precision else (value, _ATOM)
             return f"TO_CHAR({value})", _ATOM
@@ -737,7 +883,12 @@ class ExpressionTranslator:
             parts = [e.left, e.right] if isinstance(e, exp.DPipe) else list(e.expressions)
             if isinstance(e, exp.ConcatWs):    # the separator appears between every two items
                 parts = parts[1:] + [parts[0]] * (len(parts) - 2)
-            total = sum((self._type(p) or dt.string(1)).precision for p in parts)
+
+            def width(p: exp.Expression) -> int:
+                t = self._type(p) or dt.string(1)
+                return t.precision if t.is_string else t.precision + 1     # integers: digits and sign
+
+            total = sum(width(p) for p in parts)
             national = any((self._type(p) or dt.STRING_DEFAULT).datatype == "nstring" for p in parts)
             return dt.string(total, national)
         if isinstance(e, exp.Case):
@@ -751,6 +902,15 @@ class ExpressionTranslator:
             return self._type(e.this)
         if isinstance(e, (exp.Greatest, exp.Least)):
             return self._widen_all([e.this] + list(e.expressions))
+        if isinstance(e, exp.Convert):
+            target = dt.from_sqlglot(e.this)
+            style = e.args.get("style")
+            if target.is_string and isinstance(style, exp.Literal) and style.this.isdigit() \
+                    and int(style.this) in _TSQL_DATE_STYLES:
+                return dt.string(min(target.precision, _TSQL_DATE_STYLES[int(style.this)][1]))
+            return self._type(exp.Cast(this=e.expression, to=e.this))
+        if isinstance(e, (exp.LastDay, exp.DateFromParts)):
+            return dt.DATETIME
         if isinstance(e, (exp.Cast, exp.TryCast)):
             target = dt.from_sqlglot(e.to)
             source = self._type(e.this)
