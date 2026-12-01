@@ -28,13 +28,14 @@ def build_mapping_xml(sql: str, registry: RegistryProvider, target: str, mapping
                       dialect: str | None = None, dbd_name: str = "", repository: str = "REP_DEV",
                       folder: str = "FOLDER", repository_database_type: str = "Oracle",
                       source_ref_format: str | None = None, target_ref_format: str | None = None,
-                      shared_folder: str | None = None,
+                      shared_folder: str | None = None, case_insensitive: bool = False,
                       writer_options: dict | None = None) -> tuple[str, list[str]]:
     default_format = "Shortcut_to_{name}" if shared_folder else "{name}"
     source_ref_format = source_ref_format or default_format
     target_ref_format = target_ref_format or default_format
     compiler = MappingCompiler(registry, dialect=dialect, dbd_name=dbd_name,
-                               source_ref_format=source_ref_format, target_ref_format=target_ref_format)
+                               source_ref_format=source_ref_format, target_ref_format=target_ref_format,
+                               case_insensitive=case_insensitive)
     plan = compiler.compile(sql, target)
     result = transform_plan(plan, mapping_name, description=f"Generated from SQL for target {target}")
     writer = MappingXmlWriter(repository_name=repository, folder_name=folder,
@@ -64,6 +65,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="name the mapping uses for a source: '{name}' (default) or, with --shared-folder, "
                              "'Shortcut_to_{name}' (default)")
     parser.add_argument("--target-ref-format", help="name the mapping uses for a target (same defaults)")
+    parser.add_argument("--case-insensitive", action="store_true",
+                        help="the database compares strings case-insensitively (e.g. a SQL Server *_CI_* "
+                             "collation): comparisons, joins, grouping, DISTINCT and sorting ignore case")
     parser.add_argument("--skip-validation", action="store_true",
                         help="do not run the offline structural checks on the generated XML")
     args = parser.parse_args(argv)
@@ -78,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
             sql, registry, args.target, mapping_name, dialect=args.dialect, dbd_name=args.dbd,
             repository=args.repository, folder=args.folder, repository_database_type=args.repository_db_type,
             source_ref_format=args.source_ref_format, target_ref_format=args.target_ref_format,
-            shared_folder=args.shared_folder)
+            shared_folder=args.shared_folder, case_insensitive=args.case_insensitive)
     except (InvalidSqlError, UnsupportedSqlError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

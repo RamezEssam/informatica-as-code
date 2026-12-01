@@ -51,7 +51,7 @@ from sqlglot.optimizer.qualify import qualify
 from helper.registry import RegistryProvider, TableSchema
 from informatica import datatypes as dt
 from informatica.datatypes import InfaType
-from informatica.expressions import ExpressionTranslator
+from informatica.expressions import PADDED_COMPARISONS, ExpressionTranslator, string_key, string_keys_active
 from logical import plan as P
 from logical.errors import InvalidSqlError, UnsupportedSqlError
 from logical.plan import Plan, PlanNode, Port, sanitize_name, unique_port_name
@@ -263,12 +263,17 @@ class MappingCompiler:
     """Compiles one SELECT statement into a `Plan` writing to one target."""
 
     def __init__(self, registry: RegistryProvider, dialect: str | None = None, dbd_name: str = "",
-                 source_ref_format: str = "{name}", target_ref_format: str = "{name}"):
+                 source_ref_format: str = "{name}", target_ref_format: str = "{name}",
+                 case_insensitive: bool = False):
         self.registry = registry
         self.dialect = dialect
         self.dbd_name = dbd_name
         self.source_ref_format = source_ref_format
         self.target_ref_format = target_ref_format
+        # the database compares strings case-insensitively (e.g. a *_CI_* SQL Server collation)
+        self.case_insensitive = case_insensitive
+        # string comparisons, grouping and joins go through keys (case folded / trailing spaces dropped)
+        self.string_keys = string_keys_active(dialect, case_insensitive)
         self.plan = Plan()
 
     # ------------------------------------------------------------------
@@ -280,6 +285,14 @@ class MappingCompiler:
         tree = self._prepare(sql)
         result = self._query(tree, {}, sanitize_name(target_name).upper())
         self._target(result, target_name)
+        for node in self.plan.nodes.values():
+            if node.kind == P.JOINER and self.case_insensitive:
+                node.attributes["Case Sensitive String Comparison"] = "NO"
+        wide = sorted({f"{n.name}.{p.name}" for n in self.plan.nodes.values() if n.kind not in (P.SOURCE, P.TARGET)
+                       for p in n.ports if p.type.datatype == "decimal" and p.type.precision > 15})
+        if wide:
+            self._warn(f"{len(wide)} decimal port(s) have more than 15 digits (e.g. {wide[0]}); enable 'Enable high "
+                       "precision' in the session, otherwise PowerCenter computes them as double (15 digits)")
         return self.plan
 
     def _prepare(self, sql: str) -> exp.Expression:
@@ -311,9 +324,38 @@ class MappingCompiler:
         if message not in self.plan.warnings:
             self.plan.warnings.append(message)
 
-    def _translator(self, node_or_types, allow_aggregates: bool = False) -> ExpressionTranslator:
+    def _translator(self, node_or_types, allow_aggregates: bool = False,
+                    null_count_as_zero: bool = False) -> ExpressionTranslator:
         types = node_or_types if isinstance(node_or_types, dict) else {p.name: p.type for p in node_or_types.ports}
-        return ExpressionTranslator(types, allow_aggregates=allow_aggregates, dialect=self.dialect, warn=self._warn)
+        return ExpressionTranslator(types, allow_aggregates=allow_aggregates, dialect=self.dialect, warn=self._warn,
+                                    case_insensitive=self.case_insensitive, null_count_as_zero=null_count_as_zero)
+
+    def _key_text(self, port: str, t: InfaType) -> str:
+        """Expression text of the value the database compares for `port`."""
+        return string_key(port, self.dialect, self.case_insensitive) if t.is_string and self.string_keys else port
+
+    def _key_expr(self, e: exp.Expression) -> exp.Expression:
+        """sqlglot form of `_key_text` (for expressions computed later)."""
+        if (self.dialect or "").lower() in PADDED_COMPARISONS:
+            e = exp.Trim(this=e, position="TRAILING")
+        if self.case_insensitive:
+            e = exp.Upper(this=e)
+        return e
+
+    def _string_key_ports(self, stream: Stream, ports: list[str], name: str) -> tuple[Stream, dict[str, str]]:
+        """Compute comparison keys for the string `ports` (when strings
+        compare by key); returns the stream and {port: key port}."""
+        if not self.string_keys:
+            return stream, {}
+        types = {p.name: p.type for p in stream.node.ports}
+        strings = [p for p in dict.fromkeys(ports) if types[p].is_string]
+        if not strings:
+            return stream, {}
+        stream = stream.with_node(stream.node)
+        stream.extra = list(dict.fromkeys(stream.extra + list(ports)))
+        stream, keys = self._compute(stream, [(f"KEY_{p}", (self._key_text(p, types[p]), types[p])) for p in strings],
+                                     name)
+        return stream, dict(zip(strings, keys))
 
     # ------------------------------------------------------------------
     # Queries
@@ -838,6 +880,8 @@ class MappingCompiler:
                     lk = exp.Cast(this=lk, to=_datatype_for(common))
                 if rtype != common:
                     rk = exp.Cast(this=rk, to=_datatype_for(common))
+            if self.string_keys and ltype.is_string and rtype.is_string:
+                lk, rk = self._key_expr(lk), self._key_expr(rk)
             new_left.append(lk)
             new_right.append(rk)
         return new_left, new_right
@@ -846,12 +890,12 @@ class MappingCompiler:
     # GROUP BY / aggregates
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _null_safe_key(port: str, t: InfaType) -> tuple[str, InfaType]:
+    def _null_safe_key(self, port: str, t: InfaType) -> tuple[str, InfaType]:
         """A never-NULL string equal for equal values, NULL included (a Joiner
-        never matches NULL keys, SQL grouping and set operations do)."""
-        text = port if t.is_string else (f"TO_CHAR({port}, 'YYYY-MM-DD HH24:MI:SS.NS')" if t.is_temporal
-                                          else f"TO_CHAR({port})")
+        never matches NULL keys, SQL grouping and set operations do).  Strings
+        that the database compares as equal get the same key."""
+        text = self._key_text(port, t) if t.is_string else (
+            f"TO_CHAR({port}, 'YYYY-MM-DD HH24:MI:SS.NS')" if t.is_temporal else f"TO_CHAR({port})")
         width = t.precision + 1 if t.is_string else t.precision + 40
         return f"IIF(ISNULL({port}), '~', '#' || {text})", dt.string(width, t.datatype == "nstring")
 
@@ -923,19 +967,25 @@ class MappingCompiler:
                 if agg.sql() not in whole_items and agg.sql() not in {k for _, _, k in outputs}:
                     outputs.append((f"AGG{len(outputs) + 1}", agg, agg.sql()))
 
+        # strings the database treats as equal ('a' / 'A ' ...) must fall in one group:
+        # group by their comparison key, and pass one of the group's values on
+        stream, group_keys = self._string_key_ports(stream, group_ports, f"EXP_{label}_GROUP_KEYS")
         in_types = {p.name: p.type for p in stream.node.ports}
-        translator = self._translator(in_types, allow_aggregates=True)
+        # without GROUP BY, SQL returns one row even for no input: COUNT is 0 then
+        translator = self._translator(in_types, allow_aggregates=True, null_count_as_zero=not group_exprs)
         rewritten = [(base, rewrite_output(original), key) for base, original, key in outputs]
 
         # 3. build the Aggregator
         node = self.plan.add(P.AGGREGATOR, f"AGG_{label}")
         taken: set[str] = set()
         links: list[tuple[str, str]] = []
-        for port in group_ports:
+        for port in list(group_keys.values()) + group_ports:
             if port.upper() in taken:
                 continue
             taken.add(port.upper())
-            node.ports.append(Port(port, in_types[port], P.INPUT_OUTPUT, expression=port, group_by=True))
+            grouped = port not in group_keys
+            node.ports.append(Port(port, in_types[port], P.INPUT_OUTPUT, expression=port if grouped else None,
+                                   group_by=grouped))
             links.append((port, port))
         inputs: list[str] = []
         for _, r, _ in rewritten:
@@ -996,6 +1046,12 @@ class MappingCompiler:
             key = (argument.sql(), condition.sql() if condition is not None else "")
             branches.setdefault(key, {"argument": argument, "condition": condition, "aggs": []})["aggs"].append(agg)
         specs = list(branches.values())
+        if self.string_keys:
+            # COUNT(DISTINCT s) counts the strings the database tells apart
+            translator = self._translator(stream.node)
+            for spec in specs:
+                if translator.type_of(self._rewrite(spec["argument"], stream)).is_string:
+                    spec["argument"] = self._key_expr(spec["argument"])
 
         # 1. distinct arguments as ports, then the NULL-safe group keys
         stream, arg_ports = self._ensure_ports(stream, [s["argument"] for s in specs],
@@ -1017,7 +1073,7 @@ class MappingCompiler:
 
         # 3. main Aggregator: group columns and the plain aggregates
         in_types = {p.name: p.type for p in sorted_stream.node.ports}
-        translator = self._translator(in_types, allow_aggregates=True)
+        translator = self._translator(in_types, allow_aggregates=True, null_count_as_zero=not keys)
         main = self.plan.add(P.AGGREGATOR, f"AGG_{label}", attributes={"Sorted Input": sorted_by_keys})
         taken: set[str] = set()
         links: list[tuple[str, str]] = []
@@ -1082,8 +1138,9 @@ class MappingCompiler:
                 result.ports.append(Port(name, result_translator.type_of(over_distinct_rows), P.OUTPUT,
                                          expression=result_translator.translate(over_distinct_rows)))
                 outputs[agg.sql()] = name
-                if isinstance(inner, exp.Count) and condition is not None:
-                    null_to_zero.append(agg.sql())   # groups the FILTER removed entirely
+                if isinstance(inner, exp.Count) and (condition is not None or not keys):
+                    # groups the FILTER removed entirely / no input rows at all without GROUP BY
+                    null_to_zero.append(agg.sql())
             self.plan.link(dedupe, result, [(p.name, p.name) for p in result.ports if p.port_type != P.OUTPUT])
 
             master = Stream(node=result, extra=[p.name for p in result.ports if p.port_type != P.INPUT])
@@ -1276,8 +1333,7 @@ class MappingCompiler:
             "avg": translator.type_of(exp.Avg(this=value)) if value is not None else dt.DOUBLE,
         }
 
-    @staticmethod
-    def _running_function(var, new: str, func: exp.AggFunc, partials: dict[str, str],
+    def _running_function(self, var, new: str, func: exp.AggFunc, partials: dict[str, str],
                           types: dict[str, InfaType]) -> tuple[str, InfaType]:
         """Variable ports accumulating `func` across rows (reset when `new` = 1).
 
@@ -1294,6 +1350,9 @@ class MappingCompiler:
             rows = var("RUN_ROWS", dt.BIGINT, lambda me: f"IIF({new} = 1, {partials['rows']}, {me} + {partials['rows']})")
             return rows, dt.BIGINT
         if isinstance(func, (exp.Min, exp.Max)):
+            if types["value"].is_string and self.case_insensitive:
+                raise UnsupportedSqlError(f"Running MIN/MAX of strings under a case-insensitive collation is not "
+                                          f"supported: {func.sql()}")
             # A flag remembers whether any non-NULL value was seen in the partition.
             # The best-value port comes first so it reads the flag's previous-row value.
             op, part = ("<", "min") if isinstance(func, exp.Min) else (">", "max")
@@ -1341,7 +1400,9 @@ class MappingCompiler:
         seen_name = unique_port_name("v_SEEN", taken)
 
         def same(ports: list[str]) -> str:
-            checks = [f"IIF(ISNULL({p}), {prev[p][1]} = 1, {prev[p][1]} = 0 AND {p} = {prev[p][0]})" for p in ports]
+            # strings equal the way the database compares them (case, trailing spaces)
+            checks = [f"IIF(ISNULL({p}), {prev[p][1]} = 1, {prev[p][1]} = 0 AND "
+                      f"{self._key_text(p, types[p])} = {self._key_text(prev[p][0], types[p])})" for p in ports]
             return " AND ".join(checks) if checks else "TRUE"
 
         new_group = var("NEW_GROUP", dt.INTEGER,
@@ -1682,8 +1743,22 @@ class MappingCompiler:
         return QueryResult(node, list(result.columns), list(result.hidden))
 
     def _distinct(self, result: QueryResult, name: str) -> QueryResult:
-        return self._result_passthrough(result, P.AGGREGATOR, name,
-                                        group_by=lambda p: True, expression=lambda p: p.name)
+        ports = result.ports()
+        stream = Stream(node=result.node, extra=[p.name for p in ports])
+        stream, keys = self._string_key_ports(stream, [p.name for p in ports], f"EXP_{name}_KEYS")
+        if not keys:
+            return self._result_passthrough(result, P.AGGREGATOR, name,
+                                            group_by=lambda p: True, expression=lambda p: p.name)
+        # strings the database treats as equal collapse into one row, which keeps one of their values
+        node = self.plan.add(P.AGGREGATOR, name)
+        for key in keys.values():
+            node.ports.append(Port(key, stream.node.port(key).type, P.INPUT, expression=key, group_by=True))
+        for p in ports:
+            grouped = p.name not in keys
+            node.ports.append(Port(p.name, p.type, P.INPUT_OUTPUT, expression=p.name if grouped else None,
+                                   group_by=grouped))
+        self.plan.link(stream.node, node, [(p.name, p.name) for p in node.ports])
+        return QueryResult(node, list(result.columns), list(result.hidden))
 
     def _sorter(self, stream: Stream, keys: list[tuple[str, bool, bool | None]], name: str) -> Stream:
         """Sort `stream` on `keys` = (port, descending, nulls_first).  A
@@ -1712,7 +1787,8 @@ class MappingCompiler:
             low = placements.pop()
         else:
             low = (self.dialect or "").lower() in _NULLS_LOW_DIALECTS
-        node = self.plan.add(P.SORTER, name, attributes={"Null Treated Low": "YES" if low else "NO"})
+        node = self.plan.add(P.SORTER, name, attributes={"Null Treated Low": "YES" if low else "NO",
+                                                         "Case Sensitive": "NO" if self.case_insensitive else "YES"})
         visible = {p.name: p for p in stream.visible_ports()}
         for p in stream.node.output_ports():
             if any(p.name == k for k, _, _ in keys):

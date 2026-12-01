@@ -90,6 +90,22 @@ _NULL_PROPAGATING_CONCAT_WS = {"snowflake"}
 _PLUS_CONCATENATES = {"tsql"}
 # LIKE patterns support [abc] / [^abc] character classes.
 _LIKE_CHAR_CLASSES = {"tsql"}
+# String comparisons ignore trailing spaces ('a' = 'a  '), whatever the collation.
+PADDED_COMPARISONS = {"tsql"}
+
+
+def string_key(text: str, dialect: str | None, case_insensitive: bool) -> str:
+    """Informatica expression turning the string `text` into the value the
+    database compares (trailing spaces dropped, case folded)."""
+    if (dialect or "").lower() in PADDED_COMPARISONS:
+        text = f"RTRIM({text})"
+    if case_insensitive:
+        text = f"UPPER({text})"
+    return text
+
+
+def string_keys_active(dialect: str | None, case_insensitive: bool) -> bool:
+    return case_insensitive or (dialect or "").lower() in PADDED_COMPARISONS
 
 # Result types of the Informatica functions accepted as written.
 _PASSTHROUGH_TYPES: dict[str, InfaType] = {
@@ -190,12 +206,18 @@ class ExpressionTranslator:
     """Translates rewritten sqlglot expressions for one transformation."""
 
     def __init__(self, port_types: Mapping[str, InfaType], allow_aggregates: bool = False,
-                 dialect: str | None = None, warn: Callable[[str], None] | None = None):
+                 dialect: str | None = None, warn: Callable[[str], None] | None = None,
+                 case_insensitive: bool = False, null_count_as_zero: bool = False):
         self.port_types = {k.upper(): v for k, v in port_types.items()}
         self.allow_aggregates = allow_aggregates
         self.dialect = (dialect or "").lower()
         self._warn = warn or (lambda message: None)
         self._in_aggregate = False
+        # string comparisons follow a case-insensitive collation
+        self.case_insensitive = case_insensitive
+        self.padded = self.dialect in PADDED_COMPARISONS
+        # COUNT in an Aggregator without group-by ports: NULL (no input row) -> 0
+        self.null_count_as_zero = null_count_as_zero
 
     # ------------------------------------------------------------------
     # Public API
@@ -252,7 +274,35 @@ class ExpressionTranslator:
             return self._wrap(left, _CMP + 1), self._coerce_to_date(right)
         if rt is not None and rt.is_temporal:
             return self._coerce_to_date(left), self._wrap(right, _CMP + 1)
+        if self._compares_strings(left, right):
+            return self._string_key(left), self._string_key(right)
         return self._wrap(left, _CMP + 1), self._wrap(right, _CMP + 1)
+
+    # ------------------------------------------------------------------
+    # String comparison semantics (collation, trailing spaces)
+    # ------------------------------------------------------------------
+
+    @property
+    def _string_keys(self) -> bool:
+        return self.case_insensitive or self.padded
+
+    def _compares_strings(self, *items: exp.Expression) -> bool:
+        """True when comparing `items` must follow the database's string rules."""
+        if not self._string_keys:
+            return False
+        types = [self._type(i) for i in items]
+        return any(t is not None and t.is_string for t in types) and \
+            all(t is None or t.is_string for t in types)
+
+    def _string_key(self, e: exp.Expression) -> str:
+        """`e` as the database compares it: trailing spaces ignored (T-SQL),
+        case folded (case-insensitive collation)."""
+        if isinstance(e, exp.Literal) and e.is_string:
+            value = e.this.rstrip(" ") if self.padded else e.this
+            return string_literal(value.upper() if self.case_insensitive else value)
+        if isinstance(e, exp.Null):
+            return "NULL"
+        return string_key(self.translate(e), self.dialect, self.case_insensitive)
 
     def _aggregate(self, name: str, e: exp.Expression, argument: exp.Expression | None,
                    condition: exp.Expression | None = None, extra: list[str] | None = None) -> tuple[str, int]:
@@ -343,15 +393,22 @@ class ExpressionTranslator:
                     "ignore" if self.dialect in _NULL_IGNORING_CONCAT else "propagate")
             return self._concat(list(e.expressions), mode)
         if isinstance(e, exp.Between):
-            target = self._wrap(e.this, _CMP + 1)
+            low_e, high_e = e.args["low"], e.args["high"]
             temporal = (self._type(e.this) or dt.STRING_DEFAULT).is_temporal
-            low = self._coerce_to_date(e.args["low"]) if temporal else self._wrap(e.args["low"], _CMP + 1)
-            high = self._coerce_to_date(e.args["high"]) if temporal else self._wrap(e.args["high"], _CMP + 1)
+            if self._compares_strings(e.this, low_e, high_e):
+                target, low, high = (self._string_key(x) for x in (e.this, low_e, high_e))
+            else:
+                target = self._wrap(e.this, _CMP + 1)
+                low = self._coerce_to_date(low_e) if temporal else self._wrap(low_e, _CMP + 1)
+                high = self._coerce_to_date(high_e) if temporal else self._wrap(high_e, _CMP + 1)
             return f"({target} >= {low} AND {target} <= {high})", _ATOM
         if isinstance(e, exp.In):
             if e.args.get("query") is not None or e.args.get("unnest") is not None:
                 raise UnsupportedSqlError(
                     f"IN (subquery) can only be pushed into a source qualifier filter: {e.sql()}")
+            if self._compares_strings(e.this, *e.expressions):
+                values = [self._string_key(i) for i in [e.this, *e.expressions]]
+                return f"IN({', '.join(values)})", _ATOM
             temporal = (self._type(e.this) or dt.STRING_DEFAULT).is_temporal
             items = [self._coerce_to_date(i) if temporal else self.translate(i) for i in e.expressions]
             return f"IN({', '.join([self.translate(e.this)] + items)})", _ATOM
@@ -383,6 +440,8 @@ class ExpressionTranslator:
             return self._cast(e)
         if isinstance(e, (exp.Greatest, exp.Least)):
             name = "GREATEST" if isinstance(e, exp.Greatest) else "LEAST"
+            if self._compares_strings(e.this, *e.expressions):
+                self._reject_string_ordering(e)
             return self._func(name, e.this, *e.expressions)
 
         # --- strings ---------------------------------------------------
@@ -412,8 +471,14 @@ class ExpressionTranslator:
             value = self.translate(e.this)
             return f"IIF(LENGTH({value}) <= {n}, {value}, SUBSTR({value}, -{n}, {n}))", _ATOM
         if isinstance(e, exp.Replace):
-            return f"REPLACESTR(1, {self._args(e.this, e.expression, e.args.get('replacement') or exp.Literal.string(''))})", _ATOM
+            case_flag = 0 if self.case_insensitive else 1     # REPLACESTR's CaseFlag: 0 ignores case
+            return f"REPLACESTR({case_flag}, {self._args(e.this, e.expression, e.args.get('replacement') or exp.Literal.string(''))})", _ATOM
         if isinstance(e, exp.StrPosition):
+            if self.case_insensitive:
+                position = e.args.get("position")
+                items = [f"UPPER({self.translate(e.this)})", f"UPPER({self.translate(e.args.get('substr'))})"] + \
+                    ([self.translate(position)] if position is not None else [])
+                return f"INSTR({', '.join(items)})", _ATOM
             return self._func("INSTR", e.this, e.args.get("substr"), e.args.get("position"))
         if isinstance(e, exp.Pad):
             name = "LPAD" if e.args.get("is_left") else "RPAD"
@@ -438,10 +503,12 @@ class ExpressionTranslator:
             return self._func("ROUND", e.this, e.args.get("decimals"))
 
         # --- dates -----------------------------------------------------
+        # SQL evaluates the current date/time once per statement; SESSSTARTTIME is
+        # fixed for the session, where SYSDATE would change from row to row.
         if isinstance(e, exp.CurrentDate):
-            return "TRUNC(SYSDATE)", _ATOM
+            return "TRUNC(SESSSTARTTIME)", _ATOM
         if isinstance(e, (exp.CurrentTimestamp, exp.CurrentDatetime)):
-            return "SYSDATE", _ATOM
+            return "SESSSTARTTIME", _ATOM
         for cls, part in ((exp.Year, "YYYY"), (exp.Month, "MM"), (exp.Day, "DD")):
             if type(e) is cls:
                 return f"GET_DATE_PART({self.translate(e.this)}, '{part}')", _ATOM
@@ -525,10 +592,21 @@ class ExpressionTranslator:
             argument = exp.Star()
         if isinstance(e, (exp.Min, exp.Max)) and e.expressions:
             raise UnsupportedSqlError(f"{name} with several arguments is not supported: {e.sql()}")
+        if isinstance(e, (exp.Min, exp.Max)) and self.case_insensitive and argument is not None \
+                and not isinstance(argument, exp.Star) and (self._type(argument) or dt.INTEGER).is_string:
+            self._reject_string_ordering(e)
         text, prec = self._aggregate(name, e, argument, condition)
         if isinstance(e, exp.Avg) and self._integer_average(argument):
             return f"TRUNC({text})", _ATOM
+        if isinstance(e, exp.Count) and self.null_count_as_zero:
+            return f"IIF(ISNULL({text}), 0, {text})", _ATOM
         return text, prec
+
+    @staticmethod
+    def _reject_string_ordering(e: exp.Expression) -> None:
+        raise UnsupportedSqlError(
+            f"Ordering strings under a case-insensitive collation picks values Informatica (which orders them "
+            f"case-sensitively) would not; apply UPPER or LOWER explicitly: {e.sql()}")
 
     def _integer_average(self, argument: exp.Expression | None) -> bool:
         """AVG of an integer column yields a truncated integer in this dialect."""
@@ -766,14 +844,23 @@ class ExpressionTranslator:
             raise UnsupportedSqlError(f"LIKE is only supported with a literal pattern: {e.sql()}")
         escape_char = escape.this if isinstance(escape, exp.Literal) else None
         regex = like_to_regex(pattern.this, escape_char, char_classes=self.dialect in _LIKE_CHAR_CLASSES)
-        regex = ("(?is)" if isinstance(e, exp.ILike) else "(?s)") + regex
+        ignore_case = isinstance(e, exp.ILike) or self.case_insensitive
+        regex = ("(?is)" if ignore_case else "(?s)") + regex
         return f"REG_MATCH({self.translate(e.this)}, {string_literal(regex)})", _ATOM
 
     def _case(self, e: exp.Case) -> tuple[str, int]:
         subject = e.this
-        args = [self.translate(subject) if subject is not None else "TRUE"]
-        for branch in e.args.get("ifs") or []:
-            args.append(self.translate(branch.this))
+        branches = e.args.get("ifs") or []
+        if subject is not None and any(isinstance(b.this, exp.Null) for b in branches):
+            # CASE x WHEN NULL never matches in SQL; DECODE would match a NULL x
+            branches = [b for b in branches if not isinstance(b.this, exp.Null)]
+            if not branches:
+                default = e.args.get("default")
+                return (self.translate(default), _ATOM) if default is not None else ("NULL", _ATOM)
+        keyed = subject is not None and self._compares_strings(subject, *[b.this for b in branches])
+        args = [(self._string_key(subject) if keyed else self.translate(subject)) if subject is not None else "TRUE"]
+        for branch in branches:
+            args.append(self._string_key(branch.this) if keyed else self.translate(branch.this))
             args.append(self.translate(branch.args["true"]))
         default = e.args.get("default")
         if default is not None:

@@ -276,7 +276,7 @@ class Aggregation(unittest.TestCase):
     def test_conditional_aggregate_and_percentile(self):
         m = build("SELECT COUNT(*) FILTER (WHERE o.ORDER_AMOUNT > 1) AS CNT, "
                   "PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY o.ORDER_AMOUNT) AS TOTAL FROM STG_ORDERS o")
-        self.assertIn("COUNT(*, ORDER_AMOUNT > 1)", m.expressions())
+        self.assertIn("IIF(ISNULL(COUNT(*, ORDER_AMOUNT > 1)), 0, COUNT(*, ORDER_AMOUNT > 1))", m.expressions())
         self.assertIn("PERCENTILE(ORDER_AMOUNT, 90.0)", m.expressions())
 
     def test_distinct_after_join_groups_on_selected_columns(self):
@@ -571,7 +571,7 @@ class Expressions(unittest.TestCase):
         m = build("SELECT DATEDIFF(day, o.ORDER_DATE, GETDATE()) AS CNT, DATEADD(month, 1, o.ORDER_DATE) AS ORDER_DATE "
                   "FROM STG_ORDERS o", dialect="tsql")
         # DATEDIFF counts day boundaries crossed, not elapsed (fractional) days
-        self.assertIn("TO_BIGINT(DATE_DIFF(TRUNC(SYSDATE, 'DD'), TRUNC(ORDER_DATE_IN, 'DD'), 'DD'))", m.expressions())
+        self.assertIn("TO_BIGINT(DATE_DIFF(TRUNC(SESSSTARTTIME, 'DD'), TRUNC(ORDER_DATE_IN, 'DD'), 'DD'))", m.expressions())
         self.assertIn("ADD_TO_DATE(ORDER_DATE_IN, 'MM', 1)", m.expressions())
 
     def test_unknown_function_is_rejected(self):
@@ -720,7 +720,7 @@ class TsqlFunctions(unittest.TestCase):
                          "'YYYY')) * 4 + TRUNC((GET_DATE_PART(TO_DATE('2026-12-31', 'YYYY-MM-DD'), 'MM') - 1) / 3) - "
                          "TRUNC((GET_DATE_PART(ORDER_DATE, 'MM') - 1) / 3))")
         self.assertEqual(self.expression("DATEDIFF(week, o.ORDER_DATE, GETDATE())", "CNT"),
-                         "TO_BIGINT(FLOOR(DATE_DIFF(TRUNC(SYSDATE, 'DD'), TO_DATE('1900-01-07', 'YYYY-MM-DD'), 'DD') "
+                         "TO_BIGINT(FLOOR(DATE_DIFF(TRUNC(SESSSTARTTIME, 'DD'), TO_DATE('1900-01-07', 'YYYY-MM-DD'), 'DD') "
                          "/ 7) - FLOOR(DATE_DIFF(TRUNC(ORDER_DATE, 'DD'), TO_DATE('1900-01-07', 'YYYY-MM-DD'), 'DD') "
                          "/ 7))")
 
@@ -742,6 +742,88 @@ class TsqlFunctions(unittest.TestCase):
                          "IIF(ISNULL(GET_DATE_PART(TRUNC(ORDER_DATE_IN), 'YYYY')), NULL, SET_DATE_PART(SET_DATE_PART("
                          "SET_DATE_PART(TO_DATE('2000-01-01', 'YYYY-MM-DD'), 'YYYY', GET_DATE_PART(TRUNC(ORDER_DATE_IN), "
                          "'YYYY')), 'MM', 1), 'DD', 1))")
+
+
+class StringComparisons(unittest.TestCase):
+    """SQL Server ignores trailing spaces when comparing strings; a *_CI_*
+    collation also ignores case.  Everything that compares strings in the
+    mapping must do the same."""
+
+    def test_tsql_comparisons_ignore_trailing_spaces(self):
+        m = build("SELECT d.LABEL FROM (SELECT p.ORDER_STATUS AS LABEL FROM STG_PRINTS p) d "
+                  "WHERE d.LABEL = 'done  ' AND d.LABEL IN ('a', 'b ')", dialect="tsql")
+        self.assertEqual(m.attr(m.one("Filter"), "Filter Condition"),
+                         "RTRIM(LABEL) = 'done' AND IN(RTRIM(LABEL), 'a', 'b')")
+
+    def test_other_dialects_compare_strings_as_is(self):
+        m = build("SELECT d.LABEL FROM (SELECT p.ORDER_STATUS AS LABEL FROM STG_PRINTS p) d "
+                  "WHERE d.LABEL = 'done'", dialect="postgres")
+        self.assertEqual(m.attr(m.one("Filter"), "Filter Condition"), "LABEL = 'done'")
+
+    def test_case_insensitive_comparisons(self):
+        m = build("SELECT d.LABEL FROM (SELECT p.ORDER_STATUS AS LABEL FROM STG_PRINTS p) d "
+                  "WHERE d.LABEL = 'Done' AND d.LABEL LIKE 'a%' AND CASE d.LABEL WHEN 'x' THEN 1 END = 1",
+                  dialect="tsql", case_insensitive=True)
+        self.assertEqual(m.attr(m.one("Filter"), "Filter Condition"),
+                         "UPPER(RTRIM(LABEL)) = 'DONE' AND REG_MATCH(LABEL, '(?is)a.*') AND "
+                         "DECODE(UPPER(RTRIM(LABEL)), 'X', 1) = 1")
+
+    def test_join_keys_compare_like_the_database(self):
+        m = build("SELECT p.ORDER_ID FROM STG_PRINTS p JOIN STG_PRINTS q ON p.ORDER_STATUS = q.ORDER_STATUS",
+                  dialect="tsql", case_insensitive=True)
+        self.assertIn("UPPER(RTRIM(ORDER_STATUS))", m.expressions())
+        self.assertEqual(m.attr(m.one("Joiner"), "Case Sensitive String Comparison"), "NO")
+
+    def test_group_by_string_groups_on_its_key_and_keeps_a_value(self):
+        m = build("SELECT p.ORDER_STATUS, COUNT(*) AS CNT FROM STG_PRINTS p GROUP BY p.ORDER_STATUS",
+                  dialect="tsql", case_insensitive=True)
+        agg = m.ports(m.one("Aggregator"))
+        self.assertEqual(agg["KEY_ORDER_STATUS"].get("EXPRESSIONTYPE"), "GROUPBY")
+        self.assertNotEqual(agg["ORDER_STATUS"].get("EXPRESSIONTYPE"), "GROUPBY")
+        self.assertIn("UPPER(RTRIM(ORDER_STATUS))", m.expressions())
+
+    def test_distinct_and_count_distinct_use_keys(self):
+        m = build("SELECT DISTINCT d.LABEL FROM (SELECT p.ORDER_STATUS AS LABEL FROM STG_PRINTS p) d",
+                  dialect="tsql")
+        agg = m.ports(m.one("Aggregator"))
+        self.assertEqual(agg["KEY_LABEL"].get("EXPRESSIONTYPE"), "GROUPBY")
+        self.assertIn("RTRIM(LABEL)", m.expressions())
+        m = build("SELECT p.ORDER_ID, COUNT(DISTINCT p.ORDER_STATUS) AS CNT FROM STG_PRINTS p GROUP BY p.ORDER_ID",
+                  dialect="tsql", case_insensitive=True)
+        self.assertIn("UPPER(RTRIM(ORDER_STATUS))", m.expressions())
+
+    def test_window_partitions_compare_strings_like_the_database(self):
+        m = build("SELECT p.ORDER_ID AS ORDER_ID, ROW_NUMBER() OVER (PARTITION BY p.ORDER_STATUS ORDER BY p.ORDER_ID) "
+                  "AS RN FROM STG_PRINTS p", dialect="tsql", case_insensitive=True)
+        self.assertTrue(any("UPPER(RTRIM(ORDER_STATUS)) = UPPER(RTRIM(v_PREV_ORDER_STATUS))" in e
+                            for e in m.expressions()))
+        self.assertEqual(m.attr(m.one("Sorter"), "Case Sensitive"), "NO")
+
+    def test_string_ordering_under_case_insensitive_collation_is_rejected(self):
+        for sql in ("SELECT MAX(p.ORDER_STATUS) AS LABEL FROM STG_PRINTS p",
+                    "SELECT GREATEST(p.ORDER_STATUS, 'a') AS LABEL FROM STG_PRINTS p"):
+            with self.subTest(sql=sql), self.assertRaises(UnsupportedSqlError):
+                build(sql, dialect="tsql", case_insensitive=True)
+
+    def test_case_when_null_never_matches(self):
+        m = build("SELECT CASE p.ORDER_STATUS WHEN NULL THEN 'n' WHEN 'a' THEN 'x' END AS LABEL FROM STG_PRINTS p")
+        self.assertIn("DECODE(ORDER_STATUS, 'a', 'x')", m.expressions())
+
+
+class SessionSemantics(unittest.TestCase):
+    def test_current_time_is_fixed_for_the_run(self):
+        m = build("SELECT CURRENT_TIMESTAMP AS ORDER_DATE, o.ORDER_ID FROM STG_ORDERS o")
+        self.assertIn("SESSSTARTTIME", m.expressions())
+
+    def test_scalar_count_is_zero_without_rows(self):
+        m = build("SELECT COUNT(*) AS CNT FROM STG_ORDERS o")
+        self.assertIn("IIF(ISNULL(COUNT(*)), 0, COUNT(*))", m.expressions())
+        m = build("SELECT o.ORDER_ID, COUNT(*) AS CNT FROM STG_ORDERS o GROUP BY o.ORDER_ID")
+        self.assertIn("COUNT(*)", m.expressions())
+
+    def test_high_precision_warning(self):
+        m = build("SELECT SUM(o.ORDER_AMOUNT) AS TOTAL FROM STG_ORDERS o")
+        self.assertTrue(any("Enable high precision" in w for w in m.warnings))
 
 
 class NullOrdering(unittest.TestCase):

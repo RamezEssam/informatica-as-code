@@ -35,6 +35,8 @@ python main.py query.sql --sources sources.sql --targets targets.sql --target PR
 * `--dialect`: the sqlglot dialect of the query (also used to write Source Filters). Dialect-specific semantics
   are kept: for example, in `tsql` an integer division truncates, `CAST(x AS INT)` truncates and `'a' + 'b'`
   concatenates; `||` and `CONCAT` treat NULL the way the dialect does.
+* `--case-insensitive`: the database compares strings case-insensitively (for example a SQL Server `*_CI_*`
+  collation, the SQL Server default). See [String comparisons](#string-comparisons).
 * `--skip-validation`: do not run the structural checks (see [Checking output](#checking-output)) on the result.
 
 Select items are matched to target columns by name (case-insensitive).
@@ -62,6 +64,31 @@ SQL Server functions and syntax that translate:
 `CAST` / `CONVERT` of a date to text without a style, `CONVERT` style 121 and the money/float styles,
 `CONCAT` of a decimal or date without an explicit conversion, `PATINDEX`, `REPLICATE`, `REVERSE`, `STUFF`,
 `NEWID`, `GETUTCDATE`, `STRING_AGG` and `CROSS APPLY`.
+
+## String comparisons
+
+PowerCenter compares strings exactly. Databases often do not, so the mapping compares a key instead of the raw
+value wherever strings are compared: filters, `IN`, `BETWEEN`, `CASE`, join keys, `GROUP BY`, `DISTINCT`,
+`UNION`, `INTERSECT` / `EXCEPT`, `COUNT(DISTINCT ...)` and window partitions.
+
+* `tsql`: trailing spaces are ignored (`'a' = 'a  '`), as SQL Server always does. The key is `RTRIM(x)`.
+* `--case-insensitive`: case is ignored too. The key becomes `UPPER(...)`, Sorters and Joiners are set to
+  case-insensitive, `LIKE`, `REPLACE` and `CHARINDEX` ignore case. `MIN` / `MAX` / `GREATEST` / `LEAST` of
+  strings are rejected, because PowerCenter would order them case-sensitively.
+
+Grouped or de-duplicated strings that differ only in case or trailing spaces come out as one of their values,
+as in the database.
+
+## Run-time semantics
+
+* `CURRENT_TIMESTAMP`, `GETDATE()` and the like become `SESSSTARTTIME` (`CURRENT_DATE`: `TRUNC(SESSSTARTTIME)`):
+  one value for the whole run, as SQL has one per statement. It is the PowerCenter server's clock, not the
+  database's.
+* Decimals wider than 15 digits need the session's *Enable high precision* option; otherwise PowerCenter
+  computes them as double. The generator warns when the mapping has such ports.
+* An aggregate without `GROUP BY` returns one row in SQL even when no rows reach it. The mapping turns a NULL
+  `COUNT` into 0 for that case. Whether PowerCenter's Aggregator emits a row at all for empty input is not
+  documented; check it once on your server (see below).
 
 ## What each SQL construct becomes
 
@@ -132,6 +159,31 @@ transformation, Joiner rules (master/detail, branches of one pipeline only with 
 the keys of sorted-input Aggregators and Joiners, shortcuts, and source/target instances matching the catalog.
 They do not parse or type-check expression text (function names, argument types), so an import into
 PowerCenter remains the final check.
+
+### In PowerCenter
+
+Import a generated mapping into a test folder with `pmrep` (or the Designer's *Repository > Import Objects*),
+using a control file that maps the folder written in the XML to the target folder:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE IMPORTPARAMS SYSTEM "impcntl.dtd">
+<IMPORTPARAMS CHECKIN_AFTER_IMPORT="NO">
+    <FOLDERMAP SOURCEFOLDERNAME="MY_FOLDER" SOURCEREPOSITORYNAME="REP_DEV"
+               TARGETFOLDERNAME="MY_FOLDER" TARGETREPOSITORYNAME="REP_DEV"/>
+    <RESOLVECONFLICT>
+        <TYPEOBJECT OBJECTTYPENAME="ALL" RESOLUTION="REPLACE"/>
+    </RESOLVECONFLICT>
+</IMPORTPARAMS>
+```
+
+```
+pmrep connect -r REP_DEV -d <domain> -n <user> -x <password>
+pmrep objectimport -i m_PROPERTY_ANALYTICS.xml -c import_control.xml
+```
+
+Then validate the mapping in the Designer and run it once against a known data set whose result you compare
+with the query's. Do this once per kind of query you rely on, including an aggregate over an empty source.
 
 Tests:
 
