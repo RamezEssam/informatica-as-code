@@ -149,5 +149,10 @@ def widen(a: InfaType, b: InfaType) -> InfaType:
         return decimal(min(integral + scale, MAX_DECIMAL_PRECISION), scale)
     if a.is_temporal and b.is_temporal:
         return DATETIME
-    # Incompatible families: fall back to a string wide enough for either.
-    return string(max(a.precision, b.precision, 255))
+    if a.datatype == b.datatype == "binary":
+        return InfaType("binary", max(a.precision, b.precision))
+    # Incompatible families: the database would convert one side implicitly,
+    # by rules a mapping cannot reproduce exactly.
+    from logical.errors import UnsupportedSqlError
+    raise UnsupportedSqlError(f"Cannot combine a {a.datatype} with a {b.datatype} value without an explicit "
+                              "CAST (in UNION branches, CASE/COALESCE results or join keys)")

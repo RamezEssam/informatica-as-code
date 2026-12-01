@@ -147,6 +147,11 @@ def _port_ref(name: str) -> exp.Column:
     return exp.Column(this=exp.Identifier(this=name, quoted=False))
 
 
+def _average(total: str, count: str, result: InfaType) -> str:
+    """total / count; an integer result type means the dialect's AVG truncates."""
+    return f"TRUNC({total} / {count})" if result.is_integral else f"{total} / {count}"
+
+
 def _is_constant(e: exp.Expression) -> bool:
     return isinstance(e, (exp.Literal, exp.Null, exp.Boolean))
 
@@ -291,10 +296,16 @@ class MappingCompiler:
             if ident.quoted and ident.this.replace("_", "").isalnum():
                 ident.set("quoted", False)
         try:
-            return qualify(tree, dialect=self.dialect, schema=self.registry.sqlglot_schema(),
+            tree = qualify(tree, dialect=self.dialect, schema=self.registry.sqlglot_schema(),
                            quote_identifiers=False, identify=False, validate_qualify_columns=True)
         except OptimizeError as error:
             raise InvalidSqlError(f"Query does not match the source catalog: {error}") from None
+        # qualify() normalises identifiers the dialect's way (upper case for
+        # Oracle / Snowflake, lower case for most others).  The compiler works
+        # on lower-case names and resolves real names through the catalog.
+        for ident in tree.find_all(exp.Identifier):
+            ident.set("this", ident.this.lower())
+        return tree
 
     def _warn(self, message: str) -> None:
         if message not in self.plan.warnings:
@@ -365,6 +376,8 @@ class MappingCompiler:
         post_where: list[exp.Expression] = []
         sq_pushed: list[exp.Expression] = []
         for term in where_terms:
+            if _has_subquery(term):
+                self._check_native_subqueries(term, ctes)
             refs = self._refs(term, alias_set)
             if len(refs) == 1:
                 alias = next(iter(refs))
@@ -642,10 +655,55 @@ class MappingCompiler:
         new.node.attributes["Filter Condition"] = self._translator(new.node).translate(condition)
         return new
 
+    def _check_native_subqueries(self, term: exp.Expression, ctes: dict) -> None:
+        """A subquery pushed into a Source Filter runs in the database: it may
+        only read tables that exist there."""
+        if term.find(exp.With) is not None:
+            raise UnsupportedSqlError(f"WITH inside a WHERE subquery is not supported: {term.sql()}")
+        for table in term.find_all(exp.Table):
+            if table.name.lower() in ctes:
+                raise UnsupportedSqlError(
+                    f"The subquery reads the CTE '{table.name}', which does not exist in the database where the "
+                    f"source filter runs; reference the source table, or join the CTE instead: {term.sql()}")
+            if self.registry.source(table.name) is None:
+                raise InvalidSqlError(f"Table '{table.name}' is not in the source catalog")
+
+    @staticmethod
+    def _subquery_source(column: exp.Column) -> exp.Expression | None:
+        """The FROM/JOIN item of the innermost enclosing SELECT that `column`'s
+        qualifier names (None: the column belongs to the outer query)."""
+        node = column.parent
+        while node is not None:
+            if isinstance(node, exp.Select):
+                from_ = _arg(node, "from")
+                items = ([from_.this] if from_ is not None else []) + [j.this for j in node.args.get("joins") or []]
+                for item in items:
+                    if item.alias_or_name.lower() == column.table:
+                        return item
+            node = node.parent
+        return None
+
     def _push_source_filter(self, info: SqInfo, term: exp.Expression) -> None:
         sql = term.copy()
         nested = _has_subquery(sql)
-        for column in sql.find_all(exp.Column):
+        # Outer columns are qualified with the table name; an inner item
+        # named the same way would capture them, so it gets another alias.
+        renamed: dict[int, str] = {}
+        taken = {t.alias_or_name.lower() for t in sql.find_all(exp.Table, exp.Subquery)}
+        for item in list(sql.find_all(exp.Table, exp.Subquery)):
+            if item.alias_or_name.lower() == info.table.table_name.lower():
+                renamed[id(item)] = unique_port_name(f"{item.alias_or_name}_sub", taken).lower()
+        for column in list(sql.find_all(exp.Column)):
+            inner = self._subquery_source(column) if nested else None
+            if inner is not None:
+                # a column of a table the subquery reads: its catalog spelling
+                table = self.registry.source(inner.name) if isinstance(inner, exp.Table) else None
+                field_def = table.field(column.name) if table is not None else None
+                if field_def is not None:
+                    column.set("this", exp.Identifier(this=field_def.field_name, quoted=False))
+                if id(inner) in renamed:
+                    column.set("table", exp.Identifier(this=renamed[id(inner)], quoted=False))
+                continue
             if column.table != info.alias:
                 continue
             field_def = info.table.field(column.name)
@@ -653,6 +711,13 @@ class MappingCompiler:
                 raise InvalidSqlError(f"Unknown column {column.sql()}")
             column.set("this", exp.Identifier(this=field_def.field_name, quoted=False))
             column.set("table", exp.Identifier(this=info.table.table_name, quoted=False) if nested else None)
+        for item in list(sql.find_all(exp.Table, exp.Subquery)):
+            if id(item) in renamed:
+                item.set("alias", exp.TableAlias(this=exp.Identifier(this=renamed[id(item)], quoted=False)))
+        for table_expr in sql.find_all(exp.Table):
+            table = self.registry.source(table_expr.name)
+            if table is not None:
+                table_expr.set("this", exp.Identifier(this=table.table_name, quoted=False))
         info.filters.append(sql.sql(dialect=self.dialect))
         filters = info.filters
         info.node.attributes["Source Filter"] = filters[0] if len(filters) == 1 else \
@@ -1241,7 +1306,7 @@ class MappingCompiler:
                     lambda me: f"IIF({new} = 1, {nz(partials['sum'])}, {me} + {nz(partials['sum'])})")
         if isinstance(func, exp.Sum):
             return f"IIF({count} = 0, NULL, {total})", types["sum"]
-        return f"IIF({count} = 0, NULL, {total} / {count})", types["avg"]
+        return f"IIF({count} = 0, NULL, {_average(total, count, types['avg'])})", types["avg"]
 
     def _window_expression(self, stream: Stream, part_ports: list[str], order_ports: list[str],
                            funcs: list[tuple[exp.Window, str, str, int]], value_ports: dict[int, str],
@@ -1369,7 +1434,7 @@ class MappingCompiler:
             return count, dt.BIGINT
         if isinstance(func, exp.Sum):
             return f"IIF({count} = 0, NULL, {total})", types["sum"]
-        return f"IIF({count} = 0, NULL, {total} / {count})", types["avg"]
+        return f"IIF({count} = 0, NULL, {_average(total, count, types['avg'])})", types["avg"]
 
     def _window_whole(self, stream: Stream, funcs: list[tuple[exp.Window, str, str, int]], partition_seq: str,
                       label: str) -> Stream:
@@ -1578,23 +1643,34 @@ class MappingCompiler:
         return self._result_passthrough(result, P.AGGREGATOR, name,
                                         group_by=lambda p: True, expression=lambda p: p.name)
 
-    def _null_treated_low(self, keys: list[tuple[str, bool, bool | None]]) -> str:
-        votes = set()
-        for _, desc, nulls_first in keys:
-            if nulls_first is None:
-                low = (self.dialect or "").lower() in _NULLS_LOW_DIALECTS
-            else:
-                low = bool(nulls_first) != desc
-            votes.add(low)
-        if len(votes) > 1:
-            self._warn("ORDER BY mixes NULLS FIRST and NULLS LAST; a Sorter has a single "
-                       "'Null Treated Low' setting, the first key's setting is used")
-        first = keys[0]
-        low = ((self.dialect or "").lower() in _NULLS_LOW_DIALECTS) if first[2] is None else bool(first[2]) != first[1]
-        return "YES" if low else "NO"
-
     def _sorter(self, stream: Stream, keys: list[tuple[str, bool, bool | None]], name: str) -> Stream:
-        node = self.plan.add(P.SORTER, name, attributes={"Null Treated Low": self._null_treated_low(keys)})
+        """Sort `stream` on `keys` = (port, descending, nulls_first).  A
+        nulls_first of None means the NULL placement does not matter (group
+        and partition keys only need equal values to be adjacent).
+
+        A Sorter has one 'Null Treated Low' setting for all its keys.  When
+        the keys need NULLs placed differently, each such key is preceded by a
+        computed 0/1 key that puts its NULLs first or last explicitly."""
+        placements = {bool(nf) != desc for _, desc, nf in keys if nf is not None}   # True: NULL sorts low
+        flags: list[str] = []
+        if len(placements) > 1:
+            items = [(f"NULLS_{port}", (f"IIF(ISNULL({port}), {0 if nf else 1}, {1 if nf else 0})", dt.INTEGER))
+                     for port, _, nf in keys if nf is not None]
+            stream = stream.with_node(stream.node)
+            stream.extra = list(dict.fromkeys(stream.extra + [port for port, _, _ in keys]))
+            stream, flags = self._compute(stream, items, f"EXP_{name}_NULL_ORDER")
+            flagged, remaining = [], iter(flags)
+            for port, desc, nf in keys:
+                if nf is not None:
+                    flagged.append((next(remaining), False, None))
+                flagged.append((port, desc, nf))
+            keys = flagged
+            low = True      # irrelevant: every key that cares has its own NULL flag
+        elif placements:
+            low = placements.pop()
+        else:
+            low = (self.dialect or "").lower() in _NULLS_LOW_DIALECTS
+        node = self.plan.add(P.SORTER, name, attributes={"Null Treated Low": "YES" if low else "NO"})
         visible = {p.name: p for p in stream.visible_ports()}
         for p in stream.node.output_ports():
             if any(p.name == k for k, _, _ in keys):
@@ -1610,7 +1686,7 @@ class MappingCompiler:
                 node.ports.append(Port(n, p.type, P.INPUT_OUTPUT))
         self.plan.link(stream.node, node, [(p.name, p.name) for p in node.ports])
         new = stream.with_node(node)
-        new.extra = list(dict.fromkeys(new.extra + key_names))
+        new.extra = [p for p in dict.fromkeys(new.extra + key_names) if p not in flags]
         return new
 
     def _order_limit(self, result: QueryResult, e: exp.Expression, label: str, select: exp.Select | None,

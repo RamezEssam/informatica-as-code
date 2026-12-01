@@ -48,6 +48,39 @@ _PASSTHROUGH_FUNCTIONS = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Dialect semantics that differ from the Informatica expression language.
+# ---------------------------------------------------------------------------
+
+# CAST(<fraction> AS INT) truncates (elsewhere it rounds half away from zero,
+# which is what TO_INTEGER does without its flag).
+_TRUNCATING_INT_CAST = {"tsql", "spark", "spark2", "databricks", "hive", "sqlite"}
+# CAST(<double> AS INT) rounds half to even: no Informatica equivalent.
+_HALF_EVEN_FLOAT_CAST = {"postgres"}
+# AVG over an integer column returns a (truncated) integer.
+_INTEGER_AVG = {"tsql"}
+# `a || b` treats NULL as an empty string (Informatica's || does the same);
+# everywhere else a NULL operand makes the result NULL.
+_NULL_IGNORING_PIPE = {"oracle"}
+# CONCAT(...) treats NULL as an empty string when sqlglot does not say so.
+_NULL_IGNORING_CONCAT = {"oracle"}
+# CONCAT_WS returns NULL when any argument is NULL (elsewhere NULLs are skipped).
+_NULL_PROPAGATING_CONCAT_WS = {"snowflake"}
+# `string + string` concatenates, NULL-propagating.
+_PLUS_CONCATENATES = {"tsql"}
+# LIKE patterns support [abc] / [^abc] character classes.
+_LIKE_CHAR_CLASSES = {"tsql"}
+
+# Result types of the Informatica functions accepted as written.
+_PASSTHROUGH_TYPES: dict[str, InfaType] = {
+    "TO_DATE": dt.DATETIME, "ADD_TO_DATE": dt.DATETIME, "SET_DATE_PART": dt.DATETIME, "LAST_DAY": dt.DATETIME,
+    "SYSTIMESTAMP": dt.DATETIME, "TO_INTEGER": dt.INTEGER, "TO_BIGINT": dt.BIGINT, "TO_FLOAT": dt.DOUBLE,
+    "DATE_DIFF": dt.DOUBLE, "GET_DATE_PART": dt.INTEGER, "INSTR": dt.INTEGER, "ASCII": dt.INTEGER,
+    "IS_DATE": dt.INTEGER, "IS_NUMBER": dt.INTEGER, "IS_SPACES": dt.INTEGER, "REG_MATCH": dt.INTEGER,
+    "ISNULL": dt.INTEGER, "CRC32": dt.BIGINT, "CHR": dt.string(1), "MD5": dt.string(32), "SOUNDEX": dt.string(4),
+}
+
+
 def _date_format_for(literal: str) -> tuple[str, str]:
     """Return (normalised literal, Informatica date format) for a date string."""
     text = literal.strip()
@@ -98,7 +131,9 @@ def number_literal(text: str) -> str:
     return text
 
 
-def like_to_regex(pattern: str, escape: str | None = None) -> str:
+def like_to_regex(pattern: str, escape: str | None = None, char_classes: bool = False) -> str:
+    """Regex matching what LIKE `pattern` matches (``.`` matches newlines via (?s)).
+    `char_classes`: T-SQL ``[abc]``, ``[a-z]`` and ``[^abc]`` sets."""
     out = []
     i = 0
     while i < len(pattern):
@@ -107,6 +142,20 @@ def like_to_regex(pattern: str, escape: str | None = None) -> str:
             out.append(re.escape(pattern[i + 1]))
             i += 2
             continue
+        if char_classes and ch == "[":
+            end = pattern.find("]", i + 2)    # a ']' right after '[' is a member, as in T-SQL
+            if end != -1:
+                body = pattern[i + 1:end]
+                negate = body.startswith("^")
+                if negate:
+                    body = body[1:]
+                members = []
+                for j, c in enumerate(body):
+                    inner_range = c == "-" and 0 < j < len(body) - 1
+                    members.append("-" if inner_range else re.escape(c))
+                out.append(("[^" if negate else "[") + "".join(members) + "]")
+                i = end + 1
+                continue
         if ch == "%":
             out.append(".*")
         elif ch == "_":
@@ -234,6 +283,12 @@ class ExpressionTranslator:
                 return f"{left} {op} {right}", _CMP
         if isinstance(e, (exp.Add, exp.Sub)):
             lt, rt = self._type(e.left), self._type(e.right)
+            if (lt is not None and lt.is_string) or (rt is not None and rt.is_string):
+                if (isinstance(e, exp.Add) and self.dialect in _PLUS_CONCATENATES
+                        and all(t is None or t.is_string for t in (lt, rt))):
+                    return self._concat(self._flatten(e, exp.Add), "propagate")
+                raise UnsupportedSqlError(f"Arithmetic on a string relies on an implicit conversion; "
+                                          f"CAST the operand explicitly: {e.sql()}")
             if lt is not None and lt.is_temporal:
                 if isinstance(e, exp.Sub) and rt is not None and rt.is_temporal:
                     return f"DATE_DIFF({self._args(e.left, e.right)}, 'DD')", _ATOM
@@ -242,21 +297,29 @@ class ExpressionTranslator:
                     return f"ADD_TO_DATE({self.translate(e.left)}, 'DD', {amount})", _ATOM
             if rt is not None and rt.is_temporal and isinstance(e, exp.Add) and lt is not None and lt.is_numeric:
                 return f"ADD_TO_DATE({self.translate(e.right)}, 'DD', {self.translate(e.left)})", _ATOM
+        if isinstance(e, exp.Div):
+            return self._divide(e)
         for cls, (op, prec) in _ARITHMETIC.items():
             if type(e) is cls:
+                for side in (e.left, e.right):
+                    t = self._type(side)
+                    if t is not None and not t.is_numeric:
+                        raise UnsupportedSqlError(f"Arithmetic on a {t.datatype} relies on an implicit "
+                                                  f"conversion; CAST the operand explicitly: {e.sql()}")
                 return f"{self._wrap(e.left, prec)} {op} {self._wrap(e.right, prec + 1)}", prec
         if isinstance(e, exp.Mod):
             return self._func("MOD", e.left, e.right)
         if isinstance(e, exp.IntDiv):
             return f"TRUNC({self._wrap(e.left, _MUL)} / {self._wrap(e.right, _MUL + 1)})", _ATOM
         if isinstance(e, exp.DPipe):
-            return f"{self._wrap(e.left, _CONCAT)} || {self._wrap(e.right, _CONCAT + 1)}", _CONCAT
+            mode = "ignore" if self.dialect in _NULL_IGNORING_PIPE else "propagate"
+            return self._concat(self._flatten(e, exp.DPipe), mode)
+        if isinstance(e, exp.ConcatWs):     # a subclass of Concat
+            return self._concat_ws(e)
         if isinstance(e, exp.Concat):
-            return " || ".join(self._wrap(a, _CONCAT + 1) for a in e.expressions), _CONCAT
-        if isinstance(e, exp.ConcatWs):
-            sep, *items = e.expressions
-            separator = self._wrap(sep, _CONCAT + 1)
-            return f" || {separator} || ".join(self._wrap(a, _CONCAT + 1) for a in items), _CONCAT
+            mode = ("empty" if e.args.get("coalesce") else
+                    "ignore" if self.dialect in _NULL_IGNORING_CONCAT else "propagate")
+            return self._concat(list(e.expressions), mode)
         if isinstance(e, exp.Between):
             target = self._wrap(e.this, _CMP + 1)
             temporal = (self._type(e.this) or dt.STRING_DEFAULT).is_temporal
@@ -366,8 +429,10 @@ class ExpressionTranslator:
             return f"ADD_TO_DATE({self.translate(e.this)}, '{self._unit(e.args.get('unit'))}', {self.translate(e.expression)})", _ATOM
         if isinstance(e, (exp.DateSub, exp.TimestampSub, exp.DatetimeSub)):
             return f"ADD_TO_DATE({self.translate(e.this)}, '{self._unit(e.args.get('unit'))}', -{self._wrap(e.expression, _UNARY)})", _ATOM
-        if isinstance(e, (exp.DateDiff, exp.TimestampDiff, exp.DatetimeDiff)):
-            return f"DATE_DIFF({self.translate(e.this)}, {self.translate(e.expression)}, '{self._unit(e.args.get('unit'))}')", _ATOM
+        if isinstance(e, exp.DateDiff):
+            return self._date_diff_boundaries(e)
+        if isinstance(e, (exp.TimestampDiff, exp.DatetimeDiff)):
+            return self._date_diff_elapsed(e)
         if isinstance(e, (exp.DateTrunc, exp.TimestampTrunc, exp.DatetimeTrunc)):
             unit = e.args.get("unit")
             return f"TRUNC({self.translate(e.this)}, '{self._unit(unit)}')", _ATOM
@@ -379,8 +444,11 @@ class ExpressionTranslator:
             if isinstance(e.this, exp.Literal) and e.this.is_string:
                 literal, fmt = _date_format_for(e.this.this)
                 return f"TO_DATE({string_literal(literal)}, '{fmt}')", _ATOM
-            self._warn(f"{e.this.sql()} is converted to a date assuming the format YYYY-MM-DD HH24:MI:SS")
-            return f"TO_DATE({self.translate(e.this)}, 'YYYY-MM-DD HH24:MI:SS')", _ATOM
+            if isinstance(e.this, exp.Null):
+                return "NULL", _ATOM
+            raise UnsupportedSqlError(
+                f"{e.this.sql()} is text used as a date; its format is not known. Convert it explicitly with "
+                f"TO_DATE(<text>, '<format>'): {e.sql()}")
 
         # --- aggregates ------------------------------------------------
         if isinstance(e, exp.Filter) and isinstance(e.this, exp.AggFunc):
@@ -417,7 +485,119 @@ class ExpressionTranslator:
             argument = exp.Star()
         if isinstance(e, (exp.Min, exp.Max)) and e.expressions:
             raise UnsupportedSqlError(f"{name} with several arguments is not supported: {e.sql()}")
-        return self._aggregate(name, e, argument, condition)
+        text, prec = self._aggregate(name, e, argument, condition)
+        if isinstance(e, exp.Avg) and self._integer_average(argument):
+            return f"TRUNC({text})", _ATOM
+        return text, prec
+
+    def _integer_average(self, argument: exp.Expression | None) -> bool:
+        """AVG of an integer column yields a truncated integer in this dialect."""
+        if self.dialect not in _INTEGER_AVG or argument is None or isinstance(argument, exp.Distinct):
+            return False
+        t = self._type(argument)
+        return t is not None and t.is_integral
+
+    # ------------------------------------------------------------------
+    # Operators whose meaning depends on the dialect
+    # ------------------------------------------------------------------
+
+    def _integer_division(self, e: exp.Div) -> bool:
+        """`a / b` of two integers is an integer division (truncating) in this dialect."""
+        lt, rt = self._type(e.left), self._type(e.right)
+        return bool(e.args.get("typed")) and lt is not None and rt is not None and lt.is_integral and rt.is_integral
+
+    def _divide(self, e: exp.Div) -> tuple[str, int]:
+        for side in (e.left, e.right):
+            t = self._type(side)
+            if t is not None and not t.is_numeric:
+                raise UnsupportedSqlError(f"Arithmetic on a {t.datatype} relies on an implicit conversion; "
+                                          f"CAST the operand explicitly: {e.sql()}")
+        left, right = self._wrap(e.left, _MUL), self._wrap(e.right, _MUL + 1)
+        text, prec = f"{left} / {right}", _MUL
+        if self._integer_division(e):
+            text, prec = f"TRUNC({text})", _ATOM
+        if e.args.get("safe"):     # division by zero yields NULL
+            text, prec = f"IIF({self._wrap(e.right, _CMP + 1)} = 0, NULL, {text})", _ATOM
+        return text, prec
+
+    @staticmethod
+    def _flatten(e: exp.Expression, cls: type) -> list[exp.Expression]:
+        if isinstance(e, cls):
+            return ExpressionTranslator._flatten(e.left, cls) + ExpressionTranslator._flatten(e.right, cls)
+        return [e]
+
+    def _concat(self, items: list[exp.Expression], nulls: str) -> tuple[str, int]:
+        """Concatenate `items`.  Informatica's || skips a NULL operand (and is
+        NULL only when all are), so: `nulls` = "ignore" -> plain ||;
+        "empty" -> NULL counts as '' (the result is never NULL);
+        "propagate" -> any NULL operand makes the result NULL."""
+        if nulls == "empty":
+            items = [i for i in items if not isinstance(i, exp.Null)] or [exp.Literal.string("")]
+        elif nulls == "propagate" and any(isinstance(i, exp.Null) for i in items):
+            return "NULL", _ATOM
+        parts = [self._wrap(i, _CONCAT + 1) for i in items]
+        if nulls == "empty":
+            parts = [p if isinstance(i, exp.Literal) else f"IIF(ISNULL({self.translate(i)}), '', {p})"
+                     for i, p in zip(items, parts)]
+        text = " || ".join(parts)
+        if nulls == "propagate":
+            nullable = [self.translate(i) for i in items if not (isinstance(i, exp.Literal) and i.is_string)]
+            if nullable:
+                checks = " OR ".join(f"ISNULL({n})" for n in nullable)
+                return f"IIF({checks}, NULL, {text})", _ATOM
+        return text, _CONCAT
+
+    def _concat_ws(self, e: exp.ConcatWs) -> tuple[str, int]:
+        separator, *items = e.expressions
+        if not (isinstance(separator, exp.Literal) and separator.is_string):
+            raise UnsupportedSqlError(f"CONCAT_WS is only supported with a literal separator: {e.sql()}")
+        if self.dialect in _NULL_PROPAGATING_CONCAT_WS:
+            joined = [items[0]]
+            for item in items[1:]:
+                joined += [separator, item]
+            return self._concat(joined, "propagate")
+        # NULL arguments are skipped: prefix every present value with the
+        # separator, then drop the leading separator.
+        sep = string_literal(separator.this)
+        pieces = [f"IIF(ISNULL({self.translate(i)}), '', {sep} || {self._wrap(i, _CONCAT + 1)})" for i in items]
+        return f"SUBSTR({' || '.join(pieces)}, {len(separator.this) + 1})", _ATOM
+
+    def _date_operand(self, e: exp.Expression, whole: exp.Expression) -> str:
+        t = self._type(e)
+        if isinstance(e, exp.Literal) and e.is_string:
+            return self._coerce_to_date(e)
+        if t is not None and not t.is_temporal:
+            raise UnsupportedSqlError(f"{e.sql()} is not a date; convert it explicitly with TO_DATE: {whole.sql()}")
+        return self.translate(e)
+
+    def _date_diff_boundaries(self, e: exp.DateDiff) -> tuple[str, int]:
+        """DATEDIFF(unit, start, end): the number of unit boundaries crossed
+        (DATEDIFF(day, '23:00', '01:00 next day') = 1).  Informatica's
+        DATE_DIFF returns the fractional difference instead, so both dates are
+        truncated to the unit first."""
+        unit = self._unit(e.args.get("unit"))
+        end, start = self._date_operand(e.this, e), self._date_operand(e.expression, e)
+
+        def part(value: str, p: str) -> str:
+            return f"GET_DATE_PART({value}, '{p}')"
+
+        if unit == "YYYY":
+            return f"({part(end, 'YYYY')} - {part(start, 'YYYY')})", _ATOM
+        if unit == "MM":
+            return (f"(({part(end, 'YYYY')} - {part(start, 'YYYY')}) * 12 + "
+                    f"{part(end, 'MM')} - {part(start, 'MM')})"), _ATOM
+        if unit == "SS":
+            return (f"TO_BIGINT(DATE_DIFF(TRUNC({end}, 'MI'), TRUNC({start}, 'MI'), 'SS') + "
+                    f"{part(end, 'SS')} - {part(start, 'SS')})"), _ATOM
+        return f"TO_BIGINT(DATE_DIFF(TRUNC({end}, '{unit}'), TRUNC({start}, '{unit}'), '{unit}'))", _ATOM
+
+    def _date_diff_elapsed(self, e: exp.Expression) -> tuple[str, int]:
+        """TIMESTAMPDIFF(unit, start, end): whole units elapsed (truncated)."""
+        unit = self._unit(e.args.get("unit"))
+        if unit in ("YYYY", "MM"):
+            raise UnsupportedSqlError(f"Whole months/years elapsed have no exact Informatica equivalent: {e.sql()}")
+        end, start = self._date_operand(e.this, e), self._date_operand(e.expression, e)
+        return f"TO_BIGINT(DATE_DIFF({end}, {start}, '{unit}'), TRUE)", _ATOM
 
     def _percentile(self, e: exp.WithinGroup) -> tuple[str, int]:
         inner = e.this
@@ -443,9 +623,8 @@ class ExpressionTranslator:
         if not (isinstance(pattern, exp.Literal) and pattern.is_string):
             raise UnsupportedSqlError(f"LIKE is only supported with a literal pattern: {e.sql()}")
         escape_char = escape.this if isinstance(escape, exp.Literal) else None
-        regex = like_to_regex(pattern.this, escape_char)
-        if isinstance(e, exp.ILike):
-            regex = "(?i)" + regex
+        regex = like_to_regex(pattern.this, escape_char, char_classes=self.dialect in _LIKE_CHAR_CLASSES)
+        regex = ("(?is)" if isinstance(e, exp.ILike) else "(?s)") + regex
         return f"REG_MATCH({self.translate(e.this)}, {string_literal(regex)})", _ATOM
 
     def _case(self, e: exp.Case) -> tuple[str, int]:
@@ -461,9 +640,16 @@ class ExpressionTranslator:
 
     def _cast(self, e: exp.Cast) -> tuple[str, int]:
         target = dt.from_sqlglot(e.to)
+        if isinstance(e.this, exp.Null):
+            return "NULL", _ATOM
         source = self._type(e.this) or dt.STRING_DEFAULT
         value = self.translate(e.this)
         to_name = e.to.this.name.upper() if isinstance(e.to.this, exp.DataType.Type) else str(e.to.this).upper()
+        if isinstance(e, exp.TryCast) and source.is_string and not target.is_string:
+            # TRY_CAST returns NULL for text the database cannot parse; the
+            # Informatica conversions accept other spellings or fail the row.
+            raise UnsupportedSqlError(f"TRY_CAST from text has no exact Informatica equivalent; test the text "
+                                      f"with IS_NUMBER / IS_DATE and convert it explicitly: {e.sql()}")
         if target.is_temporal:
             if source.is_temporal:
                 return (f"TRUNC({value})", _ATOM) if to_name == "DATE" else (value, _ATOM)
@@ -471,9 +657,9 @@ class ExpressionTranslator:
                 literal, fmt = _date_format_for(e.this.this)
                 return f"TO_DATE({string_literal(literal)}, '{fmt}')", _ATOM
             if source.is_string:
-                fmt = "YYYY-MM-DD" if to_name == "DATE" else "YYYY-MM-DD HH24:MI:SS"
-                self._warn(f"CAST({e.this.sql()} AS {to_name}) assumes the text is formatted as {fmt}")
-                return f"TO_DATE({value}, '{fmt}')", _ATOM
+                raise UnsupportedSqlError(
+                    f"CAST of text to {to_name} depends on the text's format, which is not known; use "
+                    f"TO_DATE(<text>, '<format>') instead: {e.sql()}")
             raise UnsupportedSqlError(f"Cannot cast a {source.datatype} to a date: {e.sql()}")
         if target.is_string:
             if source.is_temporal:
@@ -484,10 +670,19 @@ class ExpressionTranslator:
             return f"TO_CHAR({value})", _ATOM
         if target.datatype == "decimal":
             return f"TO_DECIMAL({value}, {target.scale})", _ATOM
-        if target.datatype in ("integer", "small integer"):
-            return f"TO_INTEGER({value})", _ATOM
-        if target.datatype == "bigint":
-            return f"TO_BIGINT({value})", _ATOM
+        if target.is_integral:
+            function = "TO_BIGINT" if target.datatype == "bigint" else "TO_INTEGER"
+            if source.is_temporal:
+                raise UnsupportedSqlError(f"Cannot cast a date to a number: {e.sql()}")
+            if source.is_integral:
+                return f"{function}({value})", _ATOM
+            if self.dialect in _HALF_EVEN_FLOAT_CAST and source.datatype in ("double", "real"):
+                raise UnsupportedSqlError(
+                    f"CAST of a floating-point value to an integer rounds half to even here, which Informatica "
+                    f"cannot reproduce; ROUND or TRUNC the value first: {e.sql()}")
+            # TO_INTEGER(x) rounds half away from zero; TO_INTEGER(x, TRUE) truncates.
+            truncate = self.dialect in _TRUNCATING_INT_CAST
+            return (f"{function}({value}, TRUE)" if truncate else f"{function}({value})"), _ATOM
         if target.datatype in ("double", "real"):
             return f"TO_FLOAT({value})", _ATOM
         raise UnsupportedSqlError(f"Unsupported CAST target type: {e.sql()}")
@@ -504,6 +699,11 @@ class ExpressionTranslator:
             if e.is_string:
                 return dt.string(max(len(e.this), 1))
             text = number_literal(e.this)
+            if "e" in e.this.lower():      # 1e6: a float in T-SQL / MySQL, an exact numeric elsewhere
+                if self.dialect in ("tsql", "mysql"):
+                    return dt.DOUBLE
+                whole, _, frac = text.lstrip("-").partition(".")
+                return dt.decimal(len(whole) + len(frac), len(frac))
             if "." not in text:
                 return dt.INTEGER if abs(int(text)) < 2**31 else (dt.BIGINT if abs(int(text)) < 2**63 else dt.decimal(len(text), 0))
             whole, frac = text.lstrip("-").split(".")
@@ -516,6 +716,9 @@ class ExpressionTranslator:
             return dt.INTEGER
         if isinstance(e, (exp.Add, exp.Sub)):
             lt, rt = self._type(e.left), self._type(e.right)
+            if (lt is not None and lt.is_string) or (rt is not None and rt.is_string):   # T-SQL 'a' + 'b'
+                parts = [t or dt.string(1) for t in (lt, rt)]
+                return dt.string(sum(t.precision for t in parts), any(t.datatype == "nstring" for t in parts))
             if lt is not None and lt.is_temporal:
                 return dt.DOUBLE if (isinstance(e, exp.Sub) and rt is not None and rt.is_temporal) else dt.DATETIME
             if rt is not None and rt.is_temporal:
@@ -524,11 +727,16 @@ class ExpressionTranslator:
         if isinstance(e, exp.Mul):
             return self._numeric_result(self._type(e.left), self._type(e.right), "mul")
         if isinstance(e, exp.Div):
-            return self._numeric_result(self._type(e.left), self._type(e.right), "div")
+            lt, rt = self._type(e.left), self._type(e.right)
+            if self._integer_division(e):
+                return dt.BIGINT if "bigint" in (lt.datatype, rt.datatype) else dt.INTEGER
+            return self._numeric_result(lt, rt, "div")
         if isinstance(e, (exp.Mod, exp.IntDiv)):
             return self._type(e.left)
         if isinstance(e, (exp.DPipe, exp.Concat, exp.ConcatWs)):
             parts = [e.left, e.right] if isinstance(e, exp.DPipe) else list(e.expressions)
+            if isinstance(e, exp.ConcatWs):    # the separator appears between every two items
+                parts = parts[1:] + [parts[0]] * (len(parts) - 2)
             total = sum((self._type(p) or dt.string(1)).precision for p in parts)
             national = any((self._type(p) or dt.STRING_DEFAULT).datatype == "nstring" for p in parts)
             return dt.string(total, national)
@@ -579,7 +787,7 @@ class ExpressionTranslator:
                           exp.DateTrunc, exp.TimestampTrunc, exp.DatetimeTrunc)):
             return dt.DATETIME
         if isinstance(e, (exp.DateDiff, exp.TimestampDiff, exp.DatetimeDiff)):
-            return dt.DOUBLE
+            return dt.BIGINT
         if isinstance(e, exp.Filter):
             return self._type(e.this)
         if isinstance(e, exp.Count):
@@ -593,6 +801,8 @@ class ExpressionTranslator:
             return dt.DOUBLE
         if isinstance(e, exp.Avg):
             base = self._type(e.this) or dt.DOUBLE
+            if self._integer_average(e.this):
+                return dt.BIGINT if base.datatype == "bigint" else dt.INTEGER
             if base.datatype in ("double", "real"):
                 return dt.DOUBLE
             return dt.decimal(28, max(base.scale, 10))
@@ -601,7 +811,47 @@ class ExpressionTranslator:
         if isinstance(e, (exp.Median, exp.Stddev, exp.StddevSamp, exp.Variance, exp.WithinGroup)):
             return dt.DOUBLE
         if isinstance(e, exp.Anonymous):
+            return self._passthrough_type(str(e.this).upper(), list(e.expressions))
+        return dt.STRING_DEFAULT
+
+    def _passthrough_type(self, name: str, args: list[exp.Expression]) -> InfaType | None:
+        """Result type of an Informatica function written directly in the SQL."""
+        if name in _PASSTHROUGH_TYPES:
+            return _PASSTHROUGH_TYPES[name]
+
+        def arg_type(i: int) -> InfaType | None:
+            return self._type(args[i]) if i < len(args) else None
+
+        if name == "TO_DECIMAL":
+            scale = args[1] if len(args) > 1 else None
+            digits = int(scale.this) if isinstance(scale, exp.Literal) and not scale.is_string else 0
+            return dt.decimal(dt.MAX_DECIMAL_PRECISION, digits)
+        if name == "TRUNC":
+            return arg_type(0) or dt.DOUBLE
+        if name == "IIF":
+            return self._widen_all(args[1:3])
+        if name == "DECODE":
+            results = args[2::2] + ([args[-1]] if len(args) % 2 == 0 and len(args) > 2 else [])
+            return self._widen_all(results)
+        if name in ("LPAD", "RPAD"):
+            length = args[1] if len(args) > 1 else None
+            if isinstance(length, exp.Literal) and not length.is_string:
+                return dt.string(int(length.this))
             return dt.STRING_DEFAULT
+        if name in ("REPLACESTR", "REPLACECHR"):    # (CaseFlag, InputString, ...)
+            base = arg_type(1)
+            return dt.string(max(base.precision, 255), base.datatype == "nstring") if base and base.is_string \
+                else dt.STRING_DEFAULT
+        if name in ("LTRIM", "RTRIM", "SUBSTR", "INITCAP", "REG_EXTRACT", "METAPHONE"):
+            base = arg_type(0)
+            return base if base is not None and base.is_string else dt.STRING_DEFAULT
+        if name == "REG_REPLACE":
+            base = arg_type(0)
+            return dt.string(max(base.precision, 255), base.datatype == "nstring") if base and base.is_string \
+                else dt.STRING_DEFAULT
+        if name == "TO_CHAR":
+            base = arg_type(0)
+            return base if base is not None and base.is_string else dt.string(64)
         return dt.STRING_DEFAULT
 
     def _widen_all(self, items) -> InfaType | None:

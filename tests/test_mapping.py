@@ -141,9 +141,22 @@ class SourceQualifiers(unittest.TestCase):
     def test_in_subquery_runs_inside_source_filter(self):
         m = build("SELECT o.ORDER_ID FROM STG_ORDERS o WHERE o.ORDER_ID IN "
                   "(SELECT p.ORDER_ID FROM STG_PRINTS p WHERE p.ORDER_STATUS = 'x')")
-        self.assertEqual(self.attr_filter(m), "STG_ORDERS.ORDER_ID IN (SELECT p.order_id AS order_id FROM "
-                                              "stg_prints AS p WHERE p.order_status = 'x')")
+        # tables and columns inside the subquery use the catalog spelling
+        self.assertEqual(self.attr_filter(m), "STG_ORDERS.ORDER_ID IN (SELECT p.ORDER_ID AS order_id FROM "
+                                              "STG_PRINTS AS p WHERE p.ORDER_STATUS = 'x')")
         self.assertEqual(len(m.transformations("Source Qualifier")), 1)
+
+    def test_subquery_on_the_same_table_does_not_capture_outer_columns(self):
+        m = build("SELECT o.ORDER_ID FROM STG_ORDERS o WHERE EXISTS "
+                  "(SELECT 1 FROM STG_ORDERS WHERE STG_ORDERS.ORDER_ID = o.ORDER_ID + 1)", dialect="tsql")
+        self.assertEqual(self.attr_filter(m), "EXISTS(SELECT 1 AS [1] FROM STG_ORDERS AS stg_orders_sub "
+                                              "WHERE stg_orders_sub.ORDER_ID = STG_ORDERS.ORDER_ID + 1)")
+
+    def test_subquery_reading_a_cte_is_rejected(self):
+        # the Source Filter runs in the database, where the CTE does not exist
+        with self.assertRaises(UnsupportedSqlError):
+            build("WITH c AS (SELECT p.ORDER_ID FROM STG_PRINTS p) "
+                  "SELECT o.ORDER_ID FROM STG_ORDERS o WHERE o.ORDER_ID IN (SELECT c.ORDER_ID FROM c)")
 
     def test_select_distinct_single_table(self):
         m = build("SELECT DISTINCT o.ORDER_ID FROM STG_ORDERS o WHERE o.ORDER_AMOUNT > 1")
@@ -212,8 +225,13 @@ class Joins(unittest.TestCase):
         self.assertEqual(select["ORDER_ID"].get("EXPRESSION"), "ORDER_ID1")
 
     def test_key_datatypes_are_aligned(self):
-        m = build("SELECT a.ORDER_ID FROM STG_ORDERS a JOIN STG_PRINTS b ON a.ORDER_ID = b.ORDER_STATUS")
-        self.assertIn("TO_CHAR(ORDER_ID)", m.expressions())
+        m = build("SELECT a.ORDER_ID FROM STG_ORDERS a JOIN STG_ORDERS b ON a.ORDER_ID = b.ORDER_AMOUNT")
+        self.assertIn("TO_DECIMAL(ORDER_ID, 5)", m.expressions())
+
+    def test_number_joined_to_text_is_rejected(self):
+        # The database would convert one side implicitly, by its own rules.
+        with self.assertRaises(UnsupportedSqlError):
+            build("SELECT a.ORDER_ID FROM STG_ORDERS a JOIN STG_PRINTS b ON a.ORDER_ID = b.ORDER_STATUS")
 
     def test_self_join_of_a_cte_reads_the_table_twice(self):
         m = build("WITH c AS (SELECT o.ORDER_ID, o.ORDER_AMOUNT FROM STG_ORDERS o) "
@@ -534,23 +552,129 @@ class Expressions(unittest.TestCase):
         m = build("SELECT o.ORDER_ID, COALESCE(o.ORDER_AMOUNT, 0) AS ORDER_AMOUNT, "
                   "SUBSTRING(CAST(o.ORDER_ID AS VARCHAR(20)), 1, 3) || 'x' AS LABEL FROM STG_ORDERS o")
         self.assertIn("IIF(ISNULL(ORDER_AMOUNT_IN), 0, ORDER_AMOUNT_IN)", m.expressions())
-        self.assertIn("SUBSTR(TO_CHAR(ORDER_ID), 1, 3) || 'x'", m.expressions())
+        # standard SQL: a NULL operand makes || return NULL (Informatica's || would skip it)
+        self.assertIn("IIF(ISNULL(SUBSTR(TO_CHAR(ORDER_ID), 1, 3)), NULL, SUBSTR(TO_CHAR(ORDER_ID), 1, 3) || 'x')",
+                      m.expressions())
 
     def test_predicates_in_filter(self):
         m = build("SELECT d.LABEL FROM (SELECT o.ORDER_ID, CAST(o.ORDER_ID AS VARCHAR(20)) AS LABEL FROM STG_ORDERS o) d "
                   "WHERE d.ORDER_ID IN (1, 2) AND d.LABEL LIKE '1_%' AND d.LABEL <> 'it''s'")
         self.assertEqual(m.attr(m.one("Filter"), "Filter Condition"),
-                         "IN(ORDER_ID, 1, 2) AND REG_MATCH(LABEL, '1..*') AND LABEL <> 'it' || CHR(39) || 's'")
+                         "IN(ORDER_ID, 1, 2) AND REG_MATCH(LABEL, '(?s)1..*') AND LABEL <> 'it' || CHR(39) || 's'")
 
     def test_tsql_date_functions(self):
         m = build("SELECT DATEDIFF(day, o.ORDER_DATE, GETDATE()) AS CNT, DATEADD(month, 1, o.ORDER_DATE) AS ORDER_DATE "
                   "FROM STG_ORDERS o", dialect="tsql")
-        self.assertIn("DATE_DIFF(SYSDATE, ORDER_DATE_IN, 'DD')", m.expressions())
+        # DATEDIFF counts day boundaries crossed, not elapsed (fractional) days
+        self.assertIn("TO_BIGINT(DATE_DIFF(TRUNC(SYSDATE, 'DD'), TRUNC(ORDER_DATE_IN, 'DD'), 'DD'))", m.expressions())
         self.assertIn("ADD_TO_DATE(ORDER_DATE_IN, 'MM', 1)", m.expressions())
 
     def test_unknown_function_is_rejected(self):
         with self.assertRaises(UnsupportedSqlError):
             build("SELECT SOME_UDF(o.ORDER_ID) AS LABEL FROM STG_ORDERS o")
+
+
+class Dialects(unittest.TestCase):
+    def test_upper_case_normalizing_dialects(self):
+        for dialect in ("oracle", "snowflake", "postgres", "tsql"):
+            with self.subTest(dialect=dialect):
+                m = build("SELECT o.ORDER_ID, p.ORDER_STATUS FROM STG_ORDERS o JOIN STG_PRINTS p "
+                          "ON o.ORDER_ID = p.ORDER_ID WHERE o.ORDER_AMOUNT > 0", dialect=dialect)
+                self.assertEqual(m.attr(m.transformations("Source Qualifier")[0], "Source Filter"),
+                                 "ORDER_AMOUNT > 0")
+                self.assertEqual(len(m.transformations("Joiner")), 1)
+
+    def test_integer_division_and_average(self):
+        m = build("SELECT o.ORDER_ID / 2 AS CNT, AVG(o.ORDER_ID) AS TOTAL FROM STG_ORDERS o GROUP BY o.ORDER_ID",
+                  dialect="tsql")
+        self.assertIn("TRUNC(ORDER_ID / 2)", m.expressions())
+        self.assertIn("TRUNC(AVG(ORDER_ID))", m.expressions())
+        m = build("SELECT o.ORDER_ID / 2 AS TOTAL FROM STG_ORDERS o", dialect="oracle")
+        self.assertIn("ORDER_ID / 2", m.expressions())
+
+    def test_running_integer_average_truncates(self):
+        m = build("SELECT o.ORDER_ID, AVG(o.ORDER_ID) OVER (ORDER BY o.ORDER_DATE ROWS UNBOUNDED PRECEDING) AS CNT "
+                  "FROM STG_ORDERS o", dialect="tsql")
+        self.assertIn("IIF(v_RUN_COUNT = 0, NULL, TRUNC(v_RUN_SUM / v_RUN_COUNT))", m.expressions())
+
+    def test_cast_to_integer_rounds_or_truncates(self):
+        sql = "SELECT CAST(o.ORDER_AMOUNT AS INT) AS CNT FROM STG_ORDERS o"
+        self.assertIn("TO_INTEGER(ORDER_AMOUNT, TRUE)", build(sql, dialect="tsql").expressions())
+        self.assertIn("TO_INTEGER(ORDER_AMOUNT)", build(sql, dialect="oracle").expressions())
+
+    def test_string_plus_concatenates_in_tsql(self):
+        m = build("SELECT p.ORDER_STATUS + 'x' AS LABEL FROM STG_PRINTS p", dialect="tsql")
+        self.assertIn("IIF(ISNULL(ORDER_STATUS), NULL, ORDER_STATUS || 'x')", m.expressions())
+        with self.assertRaises(UnsupportedSqlError):
+            build("SELECT p.ORDER_STATUS + p.ORDER_ID AS LABEL FROM STG_PRINTS p", dialect="tsql")
+
+    def test_concatenation_nulls(self):
+        sql = "SELECT CONCAT(p.ORDER_STATUS, 'x') AS LABEL FROM STG_PRINTS p"
+        self.assertIn("IIF(ISNULL(ORDER_STATUS), '', ORDER_STATUS) || 'x'", build(sql, dialect="tsql").expressions())
+        self.assertIn("ORDER_STATUS || 'x'", build("SELECT p.ORDER_STATUS || 'x' AS LABEL FROM STG_PRINTS p",
+                                                   dialect="oracle").expressions())
+        m = build("SELECT CONCAT_WS('-', p.ORDER_STATUS, 'x') AS LABEL FROM STG_PRINTS p", dialect="tsql")
+        self.assertIn("SUBSTR(IIF(ISNULL(ORDER_STATUS), '', '-' || ORDER_STATUS) || "
+                      "IIF(ISNULL('x'), '', '-' || 'x'), 2)", m.expressions())
+
+    def test_tsql_like_character_classes(self):
+        m = build("SELECT d.LABEL FROM (SELECT CAST(o.ORDER_ID AS VARCHAR(20)) AS LABEL FROM STG_ORDERS o) d "
+                  "WHERE d.LABEL LIKE '[1-3^]%' AND d.LABEL LIKE '[^a]_'", dialect="tsql")
+        self.assertEqual(m.attr(m.one("Filter"), "Filter Condition"),
+                         r"REG_MATCH(LABEL, '(?s)[1-3\^].*') AND REG_MATCH(LABEL, '(?s)[^a].')")
+
+    def test_datediff_counts_boundaries(self):
+        m = build("SELECT DATEDIFF(month, o.ORDER_DATE, '2026-03-01') AS CNT, "
+                  "DATEDIFF(second, o.ORDER_DATE, o.ORDER_DATE) AS TOTAL FROM STG_ORDERS o", dialect="tsql")
+        self.assertIn("((GET_DATE_PART(TO_DATE('2026-03-01', 'YYYY-MM-DD'), 'YYYY') - GET_DATE_PART(ORDER_DATE, "
+                      "'YYYY')) * 12 + GET_DATE_PART(TO_DATE('2026-03-01', 'YYYY-MM-DD'), 'MM') - "
+                      "GET_DATE_PART(ORDER_DATE, 'MM'))", m.expressions())
+        self.assertIn("TO_BIGINT(DATE_DIFF(TRUNC(ORDER_DATE, 'MI'), TRUNC(ORDER_DATE, 'MI'), 'SS') + "
+                      "GET_DATE_PART(ORDER_DATE, 'SS') - GET_DATE_PART(ORDER_DATE, 'SS'))", m.expressions())
+
+    def test_informatica_functions_have_their_result_types(self):
+        m = build("SELECT d.ORDER_ID FROM (SELECT o.ORDER_ID, CAST(o.ORDER_ID AS VARCHAR(4)) AS Y FROM STG_ORDERS o) d "
+                  "WHERE TO_DATE(d.Y, 'YYYY') > '2020-01-01'")
+        self.assertEqual(m.attr(m.one("Filter"), "Filter Condition"),
+                         "TO_DATE(Y, 'YYYY') > TO_DATE('2020-01-01', 'YYYY-MM-DD')")
+
+    def test_conversions_that_would_be_guesses_are_rejected(self):
+        cases = [
+            "SELECT TRY_CAST(p.ORDER_STATUS AS INT) AS CNT FROM STG_PRINTS p",
+            "SELECT CAST(p.ORDER_STATUS AS DATE) AS ORDER_DATE FROM STG_PRINTS p",
+            "SELECT DATEDIFF(day, p.ORDER_STATUS, GETDATE()) AS CNT FROM STG_PRINTS p",
+            "SELECT o.ORDER_ID FROM STG_ORDERS o UNION ALL SELECT p.ORDER_STATUS FROM STG_PRINTS p",
+            "SELECT COALESCE(p.ORDER_STATUS, p.ORDER_ID) AS LABEL FROM STG_PRINTS p",
+        ]
+        for sql in cases:
+            with self.subTest(sql=sql), self.assertRaises(UnsupportedSqlError):
+                build(sql, dialect="tsql")
+
+    def test_half_even_float_cast_is_rejected(self):
+        with self.assertRaises(UnsupportedSqlError):
+            build("SELECT CAST(p.MIN_UNIT_AREA AS INT) AS total_units FROM dm_property p",
+                  target="PROPERTY_ANALYTICS", dialect="postgres")
+
+
+class NullOrdering(unittest.TestCase):
+    @staticmethod
+    def sort_keys(m: Mapping) -> list[tuple[str, str]]:
+        return [(f.get("NAME"), f.get("SORTDIRECTION")) for f in m.one("Sorter").findall("TRANSFORMFIELD")
+                if f.get("ISSORTKEY") == "YES"]
+
+    def test_mixed_null_placement_gets_explicit_null_keys(self):
+        m = build("SELECT o.ORDER_ID, o.ORDER_AMOUNT FROM STG_ORDERS o "
+                  "ORDER BY o.ORDER_ID NULLS FIRST, o.ORDER_AMOUNT DESC NULLS FIRST", dialect="postgres")
+        self.assertEqual(self.sort_keys(m), [("NULLS_ORDER_ID", "ASCENDING"), ("ORDER_ID", "ASCENDING"),
+                                             ("NULLS_ORDER_AMOUNT", "ASCENDING"), ("ORDER_AMOUNT", "DESCENDING")])
+        self.assertIn("IIF(ISNULL(ORDER_ID), 0, 1)", m.expressions())
+        self.assertFalse([w for w in m.warnings if "NULLS" in w])
+
+    def test_partition_keys_do_not_decide_null_placement(self):
+        m = build("SELECT o.ORDER_ID, ROW_NUMBER() OVER (PARTITION BY o.ORDER_AMOUNT ORDER BY o.ORDER_DATE "
+                  "NULLS FIRST) AS RN FROM STG_ORDERS o", dialect="postgres")
+        self.assertEqual(m.attr(m.one("Sorter"), "Null Treated Low"), "YES")
+        self.assertEqual(len(self.sort_keys(m)), 2)
 
 
 class Rejections(unittest.TestCase):
