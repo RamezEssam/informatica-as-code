@@ -18,6 +18,7 @@ import sys
 
 from helper.registry import RegistryProvider
 from informatica.transformer import transform_plan
+from informatica.validate import validate_mapping_xml
 from informatica.xmlwriter import MappingXmlWriter
 from logical.compiler import MappingCompiler
 from logical.errors import InvalidSqlError, UnsupportedSqlError
@@ -63,6 +64,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="name the mapping uses for a source: '{name}' (default) or, with --shared-folder, "
                              "'Shortcut_to_{name}' (default)")
     parser.add_argument("--target-ref-format", help="name the mapping uses for a target (same defaults)")
+    parser.add_argument("--skip-validation", action="store_true",
+                        help="do not run the offline structural checks on the generated XML")
     args = parser.parse_args(argv)
 
     mapping_name = args.mapping or f"m_{args.target.upper()}"
@@ -79,11 +82,21 @@ def main(argv: list[str] | None = None) -> int:
     except (InvalidSqlError, UnsupportedSqlError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+    problems: list[str] = []
+    if not args.skip_validation:
+        default_format = "Shortcut_to_{name}" if args.shared_folder else "{name}"
+        problems = validate_mapping_xml(xml, registry, args.source_ref_format or default_format,
+                                        args.target_ref_format or default_format, args.shared_folder)
     with open(output, "w", encoding="utf-8", newline="\n") as f:
         f.write(xml)
     for warning in warnings:
         print(f"warning: {warning}", file=sys.stderr)
     print(f"wrote {output}")
+    if problems:
+        for problem in problems:
+            print(f"error: {problem}", file=sys.stderr)
+        print(f"error: the generated mapping fails {len(problems)} structural check(s)", file=sys.stderr)
+        return 1
     return 0
 
 

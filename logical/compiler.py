@@ -1154,8 +1154,14 @@ class MappingCompiler:
         if name in self._RANKING_FUNCTIONS:
             if isinstance(func, (exp.Lag, exp.Lead)):
                 offset = func.args.get("offset")
-                if offset is not None and not (isinstance(offset, exp.Literal) and offset.this == "1"):
-                    raise UnsupportedSqlError(f"{name} is only supported with an offset of 1: {w.sql()}")
+                if offset is None:
+                    return name, "rank", 1
+                if not (isinstance(offset, exp.Literal) and not offset.is_string and offset.this.isdigit()):
+                    raise UnsupportedSqlError(f"{name} needs an integer literal offset: {w.sql()}")
+                if int(offset.this) > self._MAX_PRECEDING_ROWS:
+                    raise UnsupportedSqlError(f"{name} offset {offset.this} is larger than the supported "
+                                              f"{self._MAX_PRECEDING_ROWS} rows")
+                return name, "rank", int(offset.this)
             return name, "rank", 0
         inner = func.this if isinstance(func, exp.Filter) else func
         if not isinstance(inner, exp.AggFunc) or isinstance(inner, exp.WithinGroup):
@@ -1326,7 +1332,8 @@ class MappingCompiler:
         names = {f[1] for f in funcs if f[2] == "rank"}
         frames = {f[2] for f in funcs}
         need_ties = bool(names & {"RANK", "DENSE_RANK"}) or "range" in frames
-        lag_ports = [value_ports[id(f[0])] for f in funcs if f[1] in ("LAG", "LEAD")]
+        # offset 1 reads the previous-row ports; larger offsets keep a register chain
+        lag_ports = [value_ports[id(f[0])] for f in funcs if f[1] in ("LAG", "LEAD") and f[3] == 1]
         tracked = list(dict.fromkeys(part_ports + (order_ports if need_ties else []) + lag_ports))
         prev: dict[str, tuple[str, str]] = {}
         for p in tracked:   # names reserved now, ports appended after their uses
@@ -1364,6 +1371,7 @@ class MappingCompiler:
 
         outputs: dict[int, tuple[str, InfaType]] = {}
         shifts: list[Port] = []
+        far_lags: dict[tuple[str, int], tuple[str, str]] = {}
         for w, name, frame, back in funcs:
             if frame == "rows":
                 value = value_ports.get(id(w))
@@ -1374,6 +1382,10 @@ class MappingCompiler:
             elif frame == "bounded":
                 outputs[id(w)] = self._bounded_function(var, deferred_var, shifts, row_number, w.this, back,
                                                         value_ports.get(id(w)), node)
+            elif name in ("LAG", "LEAD") and back > 1:
+                p = value_ports[id(w)]
+                if (p, back) not in far_lags:
+                    far_lags[(p, back)] = self._lag_registers(var, deferred_var, shifts, p, types[p], back)
 
         node.ports.extend(shifts)
         for p in tracked:
@@ -1383,7 +1395,7 @@ class MappingCompiler:
         node.ports.extend(p for p in deferred if p.port_type == P.OUTPUT)
         new.extra += list(sequences.values())
 
-        for w, name, frame, _ in funcs:
+        for w, name, frame, back in funcs:
             if frame in ("whole", "range"):
                 continue
             if name == "ROW_NUMBER":
@@ -1394,11 +1406,19 @@ class MappingCompiler:
                 expression, typ = dense, dt.BIGINT
             elif name in ("LAG", "LEAD"):
                 p = value_ports[id(w)]
-                value, is_null = lag_vars[p]
                 default = w.this.args.get("default")
                 default_text = self._translator(new.node).translate(self._rewrite(default, stream)) \
                     if default is not None else "NULL"
-                expression = f"IIF({new_group} = 1, {default_text}, IIF({is_null} = 1, NULL, {value}))"
+                if back == 0:
+                    expression = p
+                elif back == 1:
+                    value, is_null = lag_vars[p]
+                    expression = f"IIF({new_group} = 1, {default_text}, IIF({is_null} = 1, NULL, {value}))"
+                else:
+                    # rows before the partition's `back`-th have no row that far back
+                    value, is_null = far_lags[(p, back)]
+                    expression = (f"IIF({row_number} <= {back}, {default_text}, "
+                                  f"IIF({is_null} = 1, NULL, {value}))")
                 typ = types[p]
             else:
                 expression, typ = outputs[id(w)]
@@ -1406,6 +1426,28 @@ class MappingCompiler:
             node.ports.append(Port(out, typ, P.OUTPUT, expression=expression))
             new.exprs[w.sql()] = out
         return new, sequences
+
+    @staticmethod
+    def _lag_registers(var, deferred_var, shifts: list[Port], value: str, typ: InfaType,
+                       back: int) -> tuple[str, str]:
+        """Variables holding `value` (and whether it was NULL) from `back` rows
+        earlier: a chain of registers that shifts by one every row.  The
+        returned variables are evaluated before the shift, so they read the
+        registers as the previous row left them."""
+        registers = [(deferred_var(f"LAG_{value}_{i}", typ), deferred_var(f"LAG_{value}_{i}_NULL", dt.INTEGER))
+                     for i in range(1, back + 1)]
+        far_value, far_null = registers[back - 1]
+        # register `back` holds, before this row's shift, the value from `back` rows ago
+        result = var(f"LAG{back}_{value}", typ, far_value.name), var(f"LAG{back}_{value}_NULL", dt.INTEGER,
+                                                                     far_null.name)
+        for i in range(back, 0, -1):     # register i takes register i-1's value, register 1 the current row
+            val, null = registers[i - 1]
+            if i == 1:
+                val.expression, null.expression = value, f"IIF(ISNULL({value}), 1, 0)"
+            else:
+                val.expression, null.expression = registers[i - 2][0].name, registers[i - 2][1].name
+            shifts += [val, null]
+        return result
 
     def _bounded_function(self, var, deferred_var, shifts: list[Port], row_number: str, func: exp.AggFunc,
                           back: int, value: str | None, node: PlanNode) -> tuple[str, InfaType]:

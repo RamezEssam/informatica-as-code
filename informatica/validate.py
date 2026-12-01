@@ -353,3 +353,40 @@ def validate_mapping_xml(xml: str, registry: RegistryProvider, source_ref_format
     if ordered != target_instances:
         problems.append("TARGETLOADORDER does not list exactly the target instances")
     return problems
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Command line: check a mapping XML file against the DDL catalog."""
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(prog="python -m informatica.validate",
+                                     description="Run the offline structural checks on a generated mapping XML.")
+    parser.add_argument("xml", help="mapping XML file")
+    parser.add_argument("--sources", required=True, help="CREATE TABLE scripts of the existing source definitions")
+    parser.add_argument("--targets", required=True, help="CREATE TABLE scripts of the existing target definitions")
+    parser.add_argument("--dialect", help="SQL dialect of the DDL files")
+    parser.add_argument("--shared-folder", help="shared folder the shortcuts point to, if the mapping uses shortcuts")
+    parser.add_argument("--source-ref-format", help="name the mapping uses for a source (default: '{name}', or "
+                                                    "'Shortcut_to_{name}' with --shared-folder)")
+    parser.add_argument("--target-ref-format", help="name the mapping uses for a target (same defaults)")
+    args = parser.parse_args(argv)
+
+    default_format = "Shortcut_to_{name}" if args.shared_folder else "{name}"
+    try:
+        registry = RegistryProvider(args.sources, args.targets, dialect=args.dialect)
+        with open(args.xml, "r", encoding="utf-8") as f:
+            xml = f.read()
+        problems = validate_mapping_xml(xml, registry, args.source_ref_format or default_format,
+                                        args.target_ref_format or default_format, args.shared_folder)
+    except (OSError, ValueError, ET.ParseError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    for problem in problems:
+        print(f"problem: {problem}", file=sys.stderr)
+    print(f"{args.xml}: {len(problems)} problem(s)")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

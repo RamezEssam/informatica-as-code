@@ -3,7 +3,17 @@
 Generates a PowerCenter 10.5 mapping (repository XML, `REPOSITORY_VERSION="189.98"`) from a SQL `SELECT`.
 
 The XML holds **only the mapping**. Its source and target instances refer by name to definitions that already
-exist in the folder you import into. No SOURCE, TARGET or SHORTCUT definitions are written.
+exist in the repository. No SOURCE or TARGET definitions are written. The one addition is `--shared-folder`
+(below): the XML then also declares `<SHORTCUT>` elements, which point to the existing definitions without
+copying them.
+
+## Setup
+
+Requires Python 3.9 or later (tested with 3.14).
+
+```
+pip install -r requirements.txt
+```
 
 ## Usage
 
@@ -21,8 +31,11 @@ python main.py query.sql --sources sources.sql --targets targets.sql --target PR
   definitions must sit directly in the folder you import into.
 * `--source-ref-format` / `--target-ref-format`: override the object names the mapping uses.
 * Table names in the DDL files must match the repository definition names exactly, including case
-  (`dm_property` is not `DM_PROPERTY`).
-* `--dialect`: the sqlglot dialect of the query (also used to write Source Filters).
+  (`dm_property` is not `DM_PROPERTY`). Source Filters use these spellings too.
+* `--dialect`: the sqlglot dialect of the query (also used to write Source Filters). Dialect-specific semantics
+  are kept: for example, in `tsql` an integer division truncates, `CAST(x AS INT)` truncates and `'a' + 'b'`
+  concatenates; `||` and `CONCAT` treat NULL the way the dialect does.
+* `--skip-validation`: do not run the structural checks (see [Checking output](#checking-output)) on the result.
 
 Select items are matched to target columns by name (case-insensitive).
 
@@ -36,23 +49,35 @@ Select items are matched to target columns by name (case-insensitive).
 | `[INNER/LEFT/RIGHT/FULL/CROSS] JOIN`, comma joins | Joiner (the preserved side is detail) |
 | GROUP BY, aggregates, HAVING | Aggregator (+ Filter) |
 | `COUNT/SUM/AVG(DISTINCT x)` | one sorted pipeline split into branches: main Aggregator + per argument a de-duplicating and an aggregating Aggregator, joined back with sorted-input Joiners on NULL-safe group keys |
-| `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD` | Sorter + Expression with variable ports |
+| `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD` (offset 0 to 100) | Sorter + Expression with variable ports |
 | aggregate `OVER (PARTITION BY ...)` with no ORDER BY, or a frame `UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` | Sorter + Expression that numbers the partitions; a sorted Aggregator per partition number, joined back with a sorted Joiner |
 | `SUM/COUNT/AVG/MIN/MAX OVER (... ORDER BY ...)` (default `RANGE` frame) | running total per group of tied rows: a sorted Aggregator per tie group, an Expression that accumulates within the partition, joined back so tied rows share a value |
 | `... ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` | running total row by row in the window Expression |
 | `SUM/COUNT/AVG ... ROWS BETWEEN n PRECEDING AND CURRENT ROW` (n ≤ 100) | the previous n values kept in variable ports that shift each row |
 | SELECT list | Expression |
 | DISTINCT | Source Qualifier *Select Distinct*, or Aggregator |
-| ORDER BY | Sorter |
+| ORDER BY | Sorter; when the keys need NULLs placed differently (`NULLS FIRST` on one, `NULLS LAST` on another), each such key is preceded by a computed NULL-placement key |
 | LIMIT / OFFSET / TOP / FETCH | Expression row counter + Filter |
 | UNION ALL / UNION | Union (+ Aggregator) |
 | INTERSECT / EXCEPT | Aggregators + Joiner (+ Filter) |
 | CTEs, derived tables | compiled inline at each reference |
-| `x IN (SELECT ...)` / `EXISTS` on a single table | inside that table's Source Filter |
+| `x IN (SELECT ...)` / `EXISTS` on a single table | inside that table's Source Filter; the subquery may only read source tables (not CTEs) |
 
-Anything without a faithful equivalent is rejected with an error instead of being approximated. Examples are
-`DISTINCT` over several expressions (`COUNT(DISTINCT a, b)`), scalar subqueries, non-equi outer joins, and
-unknown functions. For window functions, the rejected cases are:
+Anything without a faithful equivalent is rejected with an error instead of being approximated. Examples are:
+
+* `DISTINCT` over several expressions (`COUNT(DISTINCT a, b)`), scalar subqueries, non-equi outer joins, and
+  unknown functions;
+* conversions whose result the database decides by rules a mapping cannot reproduce: text converted to a date
+  with no explicit format (write `TO_DATE(x, 'YYYY-MM-DD')`), `TRY_CAST` from text, arithmetic on text, and
+  values of different kinds (text and numbers, dates and text) combined in a UNION, CASE, COALESCE or join key
+  without an explicit `CAST`;
+* `TIMESTAMPDIFF` in months or years, and in `postgres` a `CAST` of a floating-point value to an integer (which
+  rounds half to even).
+
+Informatica functions written directly in the SQL (`DECODE`, `IIF`, `TO_DATE`, `REG_MATCH`, `ADD_TO_DATE`, ...)
+are passed through unchanged.
+
+For window functions, the rejected cases are:
 
 * frames that reach forward, such as `ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING`;
 * `RANGE n PRECEDING`;
@@ -60,15 +85,31 @@ unknown functions. For window functions, the rejected cases are:
 * any aggregate other than SUM/COUNT/AVG/MIN/MAX in a running frame (MEDIAN, PERCENTILE, STDDEV and so on work
   only over a whole partition);
 * `FILTER (WHERE ...)` on a running frame;
-* `DISTINCT` inside `OVER`.
+* `DISTINCT` inside `OVER`;
+* `LAG` / `LEAD` with an offset that is not an integer literal, or is larger than 100.
 
 All window functions follow the sorted row order of one pipeline. If the session uses partitioning, partition
 it on the `PARTITION BY` columns at the window Sorter.
 
 ## Checking output
 
-`informatica/validate.py` runs offline the structural checks the PowerCenter import performs: connectors,
-port directions, fed inputs, expression references, Joiner rules, and catalog references.
+`main.py` checks every mapping it writes and exits with an error when a check fails. The same checks can be run
+on any mapping XML:
+
+```
+python -m informatica.validate m_PROPERTY_ANALYTICS.xml --sources sources.sql --targets targets.sql
+```
+
+(add `--shared-folder` and the reference formats when the mapping was generated with them).
+
+These are structural checks that mirror what the PowerCenter import validates: connectors and port directions,
+every input port fed exactly once, port names and datatypes, expressions referring only to ports of their own
+transformation, Joiner rules (master/detail, branches of one pipeline only with sorted input), rows sorted on
+the keys of sorted-input Aggregators and Joiners, shortcuts, and source/target instances matching the catalog.
+They do not parse or type-check expression text (function names, argument types), so an import into
+PowerCenter remains the final check.
+
+Tests:
 
 ```
 python -m unittest discover -s tests -t .

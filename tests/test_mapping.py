@@ -6,7 +6,10 @@ Run with:  python -m unittest discover -s tests -t .
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -14,7 +17,9 @@ from datetime import datetime
 from helper.registry import RegistryProvider
 from informatica.validate import validate_mapping_xml
 from logical.errors import InvalidSqlError, UnsupportedSqlError
+from informatica import validate as validate_cli
 from main import build_mapping_xml
+from main import main as generate_cli
 
 HERE = os.path.dirname(__file__)
 FIXTURES = os.path.join(HERE, "fixtures")
@@ -675,6 +680,85 @@ class NullOrdering(unittest.TestCase):
                   "NULLS FIRST) AS RN FROM STG_ORDERS o", dialect="postgres")
         self.assertEqual(m.attr(m.one("Sorter"), "Null Treated Low"), "YES")
         self.assertEqual(len(self.sort_keys(m)), 2)
+
+
+class LagLeadOffsets(unittest.TestCase):
+    @staticmethod
+    def window_ports(m: Mapping) -> dict[str, str]:
+        node = next(t for t in m.transformations("Expression") if t.get("NAME").endswith("_WINDOW"))
+        return {f.get("NAME"): f.get("EXPRESSION") for f in node.findall("TRANSFORMFIELD")}
+
+    def test_lag_with_offset_keeps_a_register_chain(self):
+        m = build("SELECT o.ORDER_ID, LAG(o.ORDER_AMOUNT, 2, 0) OVER (PARTITION BY o.ORDER_DATE ORDER BY o.ORDER_ID) "
+                  "AS PREV_AMOUNT FROM STG_ORDERS o")
+        ports = self.window_ports(m)
+        names = list(ports)
+        # read the oldest register before the chain shifts; the chain shifts oldest first
+        self.assertEqual(ports["v_LAG2_ORDER_AMOUNT"], "v_LAG_ORDER_AMOUNT_2")
+        self.assertEqual(ports["v_LAG_ORDER_AMOUNT_2"], "v_LAG_ORDER_AMOUNT_1")
+        self.assertEqual(ports["v_LAG_ORDER_AMOUNT_1"], "ORDER_AMOUNT")
+        self.assertLess(names.index("v_LAG2_ORDER_AMOUNT"), names.index("v_LAG_ORDER_AMOUNT_2"))
+        self.assertLess(names.index("v_LAG_ORDER_AMOUNT_2"), names.index("v_LAG_ORDER_AMOUNT_1"))
+        self.assertIn("IIF(v_ROW_NUMBER <= 2, 0, IIF(v_LAG2_ORDER_AMOUNT_NULL = 1, NULL, v_LAG2_ORDER_AMOUNT))",
+                      ports.values())
+
+    def test_lead_with_offset_reads_the_reversed_order(self):
+        m = build("SELECT o.ORDER_ID, LEAD(o.ORDER_AMOUNT, 3) OVER (ORDER BY o.ORDER_ID) AS PREV_AMOUNT "
+                  "FROM STG_ORDERS o")
+        sorter = m.one("Sorter")
+        self.assertEqual(m.ports(sorter)["ORDER_ID"].get("SORTDIRECTION"), "DESCENDING")
+        self.assertIn("IIF(v_ROW_NUMBER <= 3, NULL, IIF(v_LAG3_ORDER_AMOUNT_NULL = 1, NULL, v_LAG3_ORDER_AMOUNT))",
+                      self.window_ports(m).values())
+
+    def test_offset_zero_is_the_current_value(self):
+        m = build("SELECT o.ORDER_ID, LAG(o.ORDER_AMOUNT, 0) OVER (ORDER BY o.ORDER_ID) AS PREV_AMOUNT "
+                  "FROM STG_ORDERS o")
+        self.assertIn("ORDER_AMOUNT", self.window_ports(m).values())
+
+    def test_unsupported_offsets(self):
+        for sql in ("SELECT LAG(o.ORDER_AMOUNT, 101) OVER (ORDER BY o.ORDER_ID) AS PREV_AMOUNT FROM STG_ORDERS o",
+                    "SELECT LAG(o.ORDER_AMOUNT, o.ORDER_ID) OVER (ORDER BY o.ORDER_ID) AS PREV_AMOUNT "
+                    "FROM STG_ORDERS o"):
+            with self.subTest(sql=sql), self.assertRaises(UnsupportedSqlError):
+                build(sql)
+
+
+class CommandLine(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.catalog = ["--sources", os.path.join(FIXTURES, "sources.sql"),
+                        "--targets", os.path.join(FIXTURES, "targets.sql")]
+
+    def run_cli(self, cli, argv: list[str]) -> tuple[int, str]:
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = cli(argv)
+        return code, err.getvalue()
+
+    def generate(self) -> str:
+        query = os.path.join(self.dir.name, "q.sql")
+        with open(query, "w", encoding="utf-8") as f:
+            f.write("SELECT o.ORDER_ID, o.ORDER_AMOUNT FROM STG_ORDERS o")
+        output = os.path.join(self.dir.name, "m.xml")
+        code, err = self.run_cli(generate_cli, [query, *self.catalog, "--target", "ORDERS_OUT", "--dbd", "DB",
+                                                "-o", output])
+        self.assertEqual(code, 0, err)
+        return output
+
+    def test_generated_mapping_passes_the_validator_cli(self):
+        code, err = self.run_cli(validate_cli.main, [self.generate(), *self.catalog])
+        self.assertEqual(code, 0, err)
+
+    def test_validator_cli_reports_problems(self):
+        path = self.generate()
+        with open(path, encoding="utf-8") as f:
+            xml = f.read()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(xml.replace('TOFIELD="ORDER_AMOUNT"', 'TOFIELD="NO_SUCH_PORT"', 1))
+        code, err = self.run_cli(validate_cli.main, [path, *self.catalog])
+        self.assertEqual(code, 1)
+        self.assertIn("NO_SUCH_PORT", err)
 
 
 class Rejections(unittest.TestCase):
