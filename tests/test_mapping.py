@@ -18,8 +18,10 @@ from helper.registry import RegistryProvider
 from informatica.validate import validate_mapping_xml
 from logical.errors import InvalidSqlError, UnsupportedSqlError
 from informatica import validate as validate_cli
+from informatica.datatypes import InfaType
 from main import build_mapping_xml
 from main import main as generate_cli
+from main import parse_dbd_options
 
 HERE = os.path.dirname(__file__)
 FIXTURES = os.path.join(HERE, "fixtures")
@@ -924,6 +926,148 @@ class CommandLine(unittest.TestCase):
         code, err = self.run_cli(validate_cli.main, [path, *self.catalog])
         self.assertEqual(code, 1)
         self.assertIn("NO_SUCH_PORT", err)
+
+
+ORACLE_REGISTRY = RegistryProvider(os.path.join(FIXTURES, "oracle_sources.sql"),
+                                   os.path.join(FIXTURES, "oracle_targets.sql"), dialect="oracle")
+
+
+def build_oracle(sql: str, target: str = "ACCOUNT_CHECKS", **kwargs) -> Mapping:
+    kwargs.setdefault("dbd_name", "DB_TEST")
+    xml, warnings = build_mapping_xml(sql, ORACLE_REGISTRY, target, f"m_{target}", dialect="oracle",
+                                      repository="REP_TEST", folder="TEST", writer_options=WRITER, **kwargs)
+    ref_format = "Shortcut_to_{name}" if kwargs.get("shared_folder") else "{name}"
+    problems = validate_mapping_xml(xml, ORACLE_REGISTRY, ref_format, ref_format, kwargs.get("shared_folder"))
+    assert not problems, "\n".join(problems)
+    return Mapping(xml, warnings)
+
+
+class OracleCatalog(unittest.TestCase):
+    def test_exported_ddl_is_read(self):
+        self.assertEqual(sorted(ORACLE_REGISTRY.sources), ["ACCOUNTS", "BALANCES", "BRANCHES"])
+        self.assertEqual(ORACLE_REGISTRY.source("BRANCHES").schema, "OPS")
+        accounts = ORACLE_REGISTRY.source("ACCOUNTS")
+        self.assertEqual([f.field_name for f in accounts.fields],
+                         ["ACCOUNT_ID", "BRANCH_CODE", "PRODUCT_NUM", "BALANCE", "FX_RATE", "DPD_COUNTER",
+                          "OPEN_DATE", "VALID_FROM", "NOTE"])
+        self.assertFalse(accounts.field("ACCOUNT_ID").nullable)
+        self.assertTrue(accounts.field("BALANCE").nullable)
+
+    def test_oracle_number_types(self):
+        accounts = ORACLE_REGISTRY.source("ACCOUNTS")
+        types = {name: accounts.field(name).infa_type for name in ("PRODUCT_NUM", "BALANCE", "FX_RATE", "DPD_COUNTER")}
+        self.assertEqual(types["PRODUCT_NUM"], InfaType("decimal", 10, 0))
+        self.assertEqual(types["BALANCE"], InfaType("decimal", 18, 2))
+        self.assertEqual(types["FX_RATE"], InfaType("double", 15, 0))       # NUMBER: any scale, never decimal(18,0)
+        self.assertEqual(types["DPD_COUNTER"], InfaType("decimal", 38, 0))  # NUMBER(*,0)
+
+    def test_unsized_number_keeps_fractions_in_the_mapping(self):
+        m = build_oracle("SELECT b.AMOUNT * a.FX_RATE AS CONVERTED FROM DEV.ACCOUNTS a "
+                         "JOIN DEV.BALANCES b ON a.ACCOUNT_ID = b.ACCOUNT_ID")
+        sq = next(t for t in m.transformations("Source Qualifier") if t.get("NAME") == "SQ_ACCOUNTS")
+        self.assertEqual(m.ports(sq)["FX_RATE"].get("DATATYPE"), "double")
+
+    def test_other_statements_are_still_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bad.sql")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("CREATE TABLE T (A NUMBER);\nSELECT 1 FROM DUAL;\n")
+            with self.assertRaises(ValueError):
+                RegistryProvider(path, os.path.join(FIXTURES, "oracle_targets.sql"), dialect="oracle")
+
+
+class OracleConversions(unittest.TestCase):
+    def expression(self, select: str, target_column: str = "LABEL") -> str:
+        m = build_oracle(f"SELECT {select} AS {target_column} FROM DEV.ACCOUNTS a")
+        return m.expressions()[-1]
+
+    def test_to_char_without_format(self):
+        self.assertEqual(self.expression("TO_CHAR(a.NOTE)"), "NOTE")
+        self.assertEqual(self.expression("TO_CHAR(SUBSTR(TO_CHAR(a.ACCOUNT_ID), 1, 12))"),
+                         "SUBSTR(ACCOUNT_ID, 1, 12)")
+        self.assertEqual(self.expression("TO_CHAR(a.PRODUCT_NUM)"), "TO_CHAR(PRODUCT_NUM)")
+
+    def test_to_char_that_would_guess_is_rejected(self):
+        for item in ("a.BALANCE", "a.FX_RATE", "a.OPEN_DATE", "a.OPEN_DATE, 'YYYY'"):
+            with self.subTest(item=item), self.assertRaises(UnsupportedSqlError):
+                self.expression(f"TO_CHAR({item})")
+
+    def test_number_compared_with_text_literal(self):
+        self.assertEqual(self.expression("CASE WHEN a.PRODUCT_NUM = '11' THEN 'Y' END"),
+                         "DECODE(TRUE, PRODUCT_NUM = 11, 'Y')")
+        self.assertEqual(self.expression("CASE WHEN ROUND(a.BALANCE) <> ' 0 ' THEN 'Y' END"),
+                         "DECODE(TRUE, ROUND(BALANCE) <> 0, 'Y')")
+        self.assertEqual(self.expression("CASE WHEN a.PRODUCT_NUM IN ('1', 2) THEN 'Y' END"),
+                         "DECODE(TRUE, IN(PRODUCT_NUM, 1, 2), 'Y')")
+        self.assertEqual(self.expression("CASE WHEN a.BALANCE BETWEEN '-1.5' AND '.5' THEN 'Y' END"),
+                         "DECODE(TRUE, (BALANCE >= -1.5 AND BALANCE <= 0.5), 'Y')")
+        self.assertEqual(self.expression("CASE a.PRODUCT_NUM WHEN '7' THEN 'Y' ELSE 'N' END"),
+                         "DECODE(PRODUCT_NUM, 7, 'Y', 'N')")
+
+    def test_number_compared_with_other_text_is_rejected(self):
+        for condition in ("a.PRODUCT_NUM = a.NOTE", "a.PRODUCT_NUM = 'abc'", "a.PRODUCT_NUM IN ('1e3')"):
+            with self.subTest(condition=condition), self.assertRaises(UnsupportedSqlError):
+                self.expression(f"CASE WHEN {condition} THEN 'Y' END")
+
+    def test_tsql_converts_text_to_the_number_type(self):
+        m = build("SELECT CASE WHEN o.ORDER_AMOUNT > '1.5' THEN 'Y' END AS LABEL FROM STG_ORDERS o", dialect="tsql")
+        self.assertIn("DECODE(TRUE, ORDER_AMOUNT > 1.5, 'Y')", m.expressions())
+        with self.assertRaises(UnsupportedSqlError):     # '1.0' does not convert to a bigint in T-SQL
+            build("SELECT CASE WHEN o.ORDER_ID = '1.0' THEN 'Y' END AS LABEL FROM STG_ORDERS o", dialect="tsql")
+
+
+class DbdPerSchema(unittest.TestCase):
+    SQL = ("SELECT a.ACCOUNT_ID, b.BRANCH_NAME AS LABEL FROM DEV.ACCOUNTS a "
+           "JOIN OPS.BRANCHES b ON a.BRANCH_CODE = b.BRANCH_CODE")
+
+    @staticmethod
+    def source_dbds(m: Mapping) -> dict[str, str]:
+        return {i.get("TRANSFORMATION_NAME"): i.get("DBDNAME") for i in m.mapping.findall("INSTANCE")
+                if i.get("TYPE") == "SOURCE"}
+
+    def test_each_schema_gets_its_dbd(self):
+        m = build_oracle(self.SQL, dbd_name="", dbd_by_schema={"dev": "DB_DEV", "OPS": "DB_OPS"})
+        self.assertEqual(self.source_dbds(m), {"ACCOUNTS": "DB_DEV", "BRANCHES": "DB_OPS"})
+        self.assertFalse(any("--dbd" in w for w in m.warnings))
+
+    def test_shortcuts_reference_the_schema_dbd(self):
+        m = build_oracle(self.SQL, dbd_name="", dbd_by_schema={"DEV": "DB_DEV", "OPS": "DB_OPS"},
+                         shared_folder="Shared_metadata")
+        shortcuts = {s.get("REFERENCEDDBD") for s in m.root.iter("SHORTCUT") if s.get("OBJECTTYPE") == "SOURCE"}
+        self.assertEqual(shortcuts, {"DB_DEV", "DB_OPS"})
+
+    def test_unlisted_schemas_use_the_default(self):
+        m = build_oracle(self.SQL, dbd_name="DB_DEFAULT", dbd_by_schema={"OPS": "DB_OPS", "HR": "DB_HR"})
+        self.assertEqual(self.source_dbds(m), {"ACCOUNTS": "DB_DEFAULT", "BRANCHES": "DB_OPS"})
+        self.assertTrue(any("HR" in w and "unused" in w for w in m.warnings))
+
+    def test_schema_without_dbd_is_an_error(self):
+        with self.assertRaises(InvalidSqlError):
+            build_oracle(self.SQL, dbd_name="", dbd_by_schema={"OPS": "DB_OPS"})
+
+    def test_dbd_options(self):
+        self.assertEqual(parse_dbd_options(["DB"]), ("DB", {}))
+        self.assertEqual(parse_dbd_options(["dev=DB_DEV", "DB", "OPS = DB_OPS"]),
+                         ("DB", {"DEV": "DB_DEV", "OPS": "DB_OPS"}))
+        for values in (["A", "B"], ["DEV=A", "DEV=B"], ["=A"], ["DEV="]):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                parse_dbd_options(values)
+
+    def test_command_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            query, output = os.path.join(tmp, "q.sql"), os.path.join(tmp, "m.xml")
+            with open(query, "w", encoding="utf-8") as f:
+                f.write(self.SQL)
+            argv = [query, "--sources", os.path.join(FIXTURES, "oracle_sources.sql"),
+                    "--targets", os.path.join(FIXTURES, "oracle_targets.sql"), "--target", "ACCOUNT_CHECKS",
+                    "--dialect", "oracle", "--dbd", "DEV=DB_DEV", "--dbd", "OPS=DB_OPS", "-o", output]
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                code = generate_cli(argv)
+            self.assertEqual(code, 0, err.getvalue())
+            with open(output, encoding="utf-8") as f:
+                xml = f.read()
+            self.assertIn('DBDNAME="DB_DEV"', xml)
+            self.assertIn('DBDNAME="DB_OPS"', xml)
 
 
 class Rejections(unittest.TestCase):

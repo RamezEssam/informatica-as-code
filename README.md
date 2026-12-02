@@ -23,8 +23,17 @@ python main.py query.sql --sources sources.sql --targets targets.sql --target PR
 ```
 
 * `--sources` / `--targets`: `CREATE TABLE` scripts describing the definitions that exist in the folder
-  (separated by `;` or `--####`). They are used to resolve and validate columns and to type ports.
-* `--dbd`: the DBD name the source definitions live under.
+  (separated by `;` or `--####`). They are used to resolve and validate columns and to type ports. Scripts
+  exported by a database tool (such as Oracle's DBMS_METADATA / SQL Developer DDL) can be used as they are:
+  `CREATE INDEX`, `ALTER`, `COMMENT` and `GRANT` statements are skipped, and constraint states and physical
+  attributes (`ENABLE`, `USING INDEX`, `STORAGE`, `TABLESPACE`, ...) are ignored. Any other statement is an error.
+  Oracle `NUMBER` without a precision becomes a `double` port (it can hold any scale), `NUMBER(*,s)` a
+  `decimal(38,s)`.
+* `--dbd`: the DBD name the source definitions live under. When sources of different schemas (owners) live under
+  different DBDs, repeat it as `SCHEMA=DBD`; a value without `SCHEMA=` is the DBD of all other sources:
+  `--dbd DEV_BFD=DB_BFD --dbd DLH_SEP26=DB_DLH --dbd DB_OTHER`. A source's schema is the one its `CREATE TABLE`
+  names (`"DEV_BFD"."TE_ISB_CRR_KTO_S"`), else the one the query names. Without a default, a source whose schema
+  has no DBD is an error. Table names must still be unique across schemas.
 * `--shared-folder`: set this when the definitions live in a shared folder (for example `Shared_metadata`). The
   mapping then uses shortcuts named `Shortcut_to_<name>` and the XML declares them with `<SHORTCUT>`
   elements. These are pointers to the existing definitions, not copies of them. Without this option, the
@@ -64,6 +73,13 @@ SQL Server functions and syntax that translate:
 `CAST` / `CONVERT` of a date to text without a style, `CONVERT` style 121 and the money/float styles,
 `CONCAT` of a decimal or date without an explicit conversion, `PATINDEX`, `REPLICATE`, `REVERSE`, `STUFF`,
 `NEWID`, `GETUTCDATE`, `STRING_AGG` and `CROSS APPLY`.
+
+Oracle's `TO_CHAR(x)` without a format translates when `x` is text (it is returned as is) or an integer;
+`TO_CHAR` of a fractional number or a date without a format, and `TO_CHAR` with a format, are rejected.
+
+A number compared with a text literal (`num_col = '11'`, `IN ('1', '2')`, `BETWEEN`, `CASE num_col WHEN '7'`)
+compares with the number the literal stands for, as the databases do; in `tsql` the literal must also convert to
+the column's type (`'1.0'` does not convert to an `INT`). A number compared with any other text is rejected.
 
 ## String comparisons
 

@@ -264,10 +264,12 @@ class MappingCompiler:
 
     def __init__(self, registry: RegistryProvider, dialect: str | None = None, dbd_name: str = "",
                  source_ref_format: str = "{name}", target_ref_format: str = "{name}",
-                 case_insensitive: bool = False):
+                 case_insensitive: bool = False, dbd_by_schema: dict[str, str] | None = None):
         self.registry = registry
         self.dialect = dialect
+        # DBD of the sources: per schema (owner) of the table, else `dbd_name`
         self.dbd_name = dbd_name
+        self.dbd_by_schema = {k.upper(): v for k, v in (dbd_by_schema or {}).items()}
         self.source_ref_format = source_ref_format
         self.target_ref_format = target_ref_format
         # the database compares strings case-insensitively (e.g. a *_CI_* SQL Server collation)
@@ -282,9 +284,13 @@ class MappingCompiler:
 
     def compile(self, sql: str, target_name: str) -> Plan:
         self.plan = Plan()
+        self._used_schemas: set[str] = set()
         tree = self._prepare(sql)
         result = self._query(tree, {}, sanitize_name(target_name).upper())
         self._target(result, target_name)
+        unused = sorted(set(self.dbd_by_schema) - self._used_schemas)
+        if unused:
+            self._warn(f"No source of the query is in schema(s) {', '.join(unused)}; their --dbd setting is unused")
         for node in self.plan.nodes.values():
             if node.kind == P.JOINER and self.case_insensitive:
                 node.attributes["Case Sensitive String Comparison"] = "NO"
@@ -573,6 +579,19 @@ class MappingCompiler:
             return self._derived(self._query(item.this, ctes, alias.upper()), alias)
         raise UnsupportedSqlError(f"Unsupported FROM item: {item.sql()}")
 
+    def _dbd_for(self, table: TableSchema, table_expr: exp.Table) -> str:
+        """DBD the source definition of `table` lives under: the one given for
+        its schema (from the DDL, else from the query), else the default."""
+        schema = (table.schema or table_expr.db or "").upper()
+        if schema and schema in self.dbd_by_schema:
+            self._used_schemas.add(schema)
+            return self.dbd_by_schema[schema]
+        if not self.dbd_name and self.dbd_by_schema:
+            where = f"schema {schema}" if schema else "no schema"
+            raise InvalidSqlError(f"No DBD given for source {table.table_name} ({where}); add --dbd "
+                                  f"{schema or '<DBD>'}{'=<DBD>' if schema else ''} or a default --dbd <DBD>")
+        return self.dbd_name
+
     def _derived(self, result: QueryResult, alias: str) -> Stream:
         cols = {(alias, name): port for name, port in result.columns}
         return Stream(node=result.node, cols=cols)
@@ -583,7 +602,7 @@ class MappingCompiler:
             raise InvalidSqlError(f"Table '{table_expr.name}' is not in the source catalog")
         ref_name = self.source_ref_format.format(name=table.table_name)
         source = self.plan.add(P.SOURCE, ref_name, ref_name=ref_name, object_name=table.table_name,
-                               dbd_name=self.dbd_name,
+                               dbd_name=self._dbd_for(table, table_expr),
                                ports=[Port(f.field_name, f.infa_type, P.OUTPUT) for f in table.fields])
         fields = [table.field(n) for n in needed]
         if any(f is None for f in fields):

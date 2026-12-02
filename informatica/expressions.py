@@ -55,6 +55,8 @@ _TSQL_DATE_STYLES: dict[int, tuple[str, int]] = {
     20: ("YYYY-MM-DD HH24:MI:SS", 19), 120: ("YYYY-MM-DD HH24:MI:SS", 19),
     8: ("HH24:MI:SS", 8), 108: ("HH24:MI:SS", 8),
 }
+# Text every dialect converts to the same number when it is compared with one.
+_NUMERIC_TEXT = re.compile(r"[+-]?(\d+(\.\d*)?|\.\d+)")
 # A Sunday: T-SQL DATEDIFF(week, ...) counts Saturday-to-Sunday boundaries, whatever DATEFIRST is.
 _SUNDAY = "TO_DATE('1900-01-07', 'YYYY-MM-DD')"
 
@@ -274,6 +276,9 @@ class ExpressionTranslator:
             return self._wrap(left, _CMP + 1), self._coerce_to_date(right)
         if rt is not None and rt.is_temporal:
             return self._coerce_to_date(left), self._wrap(right, _CMP + 1)
+        numbers = self._numbers_compared_with_text([left, right])
+        if numbers is not None:
+            return numbers[0], numbers[1]
         if self._compares_strings(left, right):
             return self._string_key(left), self._string_key(right)
         return self._wrap(left, _CMP + 1), self._wrap(right, _CMP + 1)
@@ -395,7 +400,10 @@ class ExpressionTranslator:
         if isinstance(e, exp.Between):
             low_e, high_e = e.args["low"], e.args["high"]
             temporal = (self._type(e.this) or dt.STRING_DEFAULT).is_temporal
-            if self._compares_strings(e.this, low_e, high_e):
+            numbers = None if temporal else self._numbers_compared_with_text([e.this, low_e, high_e])
+            if numbers is not None:
+                target, low, high = numbers
+            elif self._compares_strings(e.this, low_e, high_e):
                 target, low, high = (self._string_key(x) for x in (e.this, low_e, high_e))
             else:
                 target = self._wrap(e.this, _CMP + 1)
@@ -406,6 +414,9 @@ class ExpressionTranslator:
             if e.args.get("query") is not None or e.args.get("unnest") is not None:
                 raise UnsupportedSqlError(
                     f"IN (subquery) can only be pushed into a source qualifier filter: {e.sql()}")
+            numbers = self._numbers_compared_with_text([e.this, *e.expressions])
+            if numbers is not None:
+                return f"IN({', '.join(numbers)})", _ATOM
             if self._compares_strings(e.this, *e.expressions):
                 values = [self._string_key(i) for i in [e.this, *e.expressions]]
                 return f"IN({', '.join(values)})", _ATOM
@@ -438,6 +449,8 @@ class ExpressionTranslator:
             return f"IIF({left} = {right}, NULL, {self.translate(e.this)})", _ATOM
         if isinstance(e, (exp.Cast, exp.TryCast)):
             return self._cast(e)
+        if isinstance(e, exp.ToChar):
+            return self._to_char(e)
         if isinstance(e, (exp.Greatest, exp.Least)):
             name = "GREATEST" if isinstance(e, exp.Greatest) else "LEAST"
             if self._compares_strings(e.this, *e.expressions):
@@ -857,10 +870,17 @@ class ExpressionTranslator:
             if not branches:
                 default = e.args.get("default")
                 return (self.translate(default), _ATOM) if default is not None else ("NULL", _ATOM)
-        keyed = subject is not None and self._compares_strings(subject, *[b.this for b in branches])
-        args = [(self._string_key(subject) if keyed else self.translate(subject)) if subject is not None else "TRUE"]
-        for branch in branches:
-            args.append(self._string_key(branch.this) if keyed else self.translate(branch.this))
+        numbers = None if subject is None else self._numbers_compared_with_text([subject, *[b.this for b in branches]])
+        keyed = numbers is None and subject is not None and self._compares_strings(subject, *[b.this for b in branches])
+        if numbers is not None:
+            args = [numbers[0]]
+        else:
+            args = [(self._string_key(subject) if keyed else self.translate(subject)) if subject is not None else "TRUE"]
+        for i, branch in enumerate(branches):
+            if numbers is not None:
+                args.append(numbers[i + 1])
+            else:
+                args.append(self._string_key(branch.this) if keyed else self.translate(branch.this))
             args.append(self.translate(branch.args["true"]))
         default = e.args.get("default")
         if default is not None:
@@ -919,6 +939,55 @@ class ExpressionTranslator:
         if target.datatype in ("double", "real"):
             return f"TO_FLOAT({value})", _ATOM
         raise UnsupportedSqlError(f"Unsupported CAST target type: {e.sql()}")
+
+    def _to_char(self, e: exp.ToChar) -> tuple[str, int]:
+        """TO_CHAR(x) without a format (Oracle, Snowflake)."""
+        sql = e.sql(dialect=self.dialect or None)
+        if e.args.get("format") is not None or e.args.get("nlsparam") is not None:
+            raise UnsupportedSqlError(f"TO_CHAR with a format is not supported: {sql}")
+        if isinstance(e.this, exp.Null):
+            return "NULL", _ATOM
+        source = self._type(e.this) or dt.STRING_DEFAULT
+        if source.is_string:
+            return self._t(e.this)
+        if source.is_integral or (source.datatype == "decimal" and source.scale == 0):
+            return f"TO_CHAR({self.translate(e.this)})", _ATOM
+        if source.is_temporal:
+            raise UnsupportedSqlError(f"TO_CHAR of a date without a format follows the database session's date "
+                                      f"format, which is not known; give the format, e.g. "
+                                      f"TO_CHAR(<date>, 'YYYY-MM-DD'): {sql}")
+        raise UnsupportedSqlError(f"TO_CHAR of a {source.datatype} without a format writes the number in the "
+                                  f"database's own way (e.g. '.5' for 0.5), which Informatica's TO_CHAR does not "
+                                  f"reproduce; ROUND/TRUNC it to an integer or convert it explicitly: {sql}")
+
+    # ------------------------------------------------------------------
+    # Comparing numbers with text
+    # ------------------------------------------------------------------
+
+    def _numbers_compared_with_text(self, items: list[exp.Expression]) -> list[str] | None:
+        """When `items` compare numbers with text, each item rendered as a
+        number (the database converts the text); None when they do not mix."""
+        types = [self._type(i) for i in items]
+        number = next((t for t in types if t is not None and t.is_numeric), None)
+        if number is None or not any(t is not None and t.is_string for t in types):
+            return None
+        return [self._number_from_text(i, number) if t is not None and t.is_string else self._wrap(i, _CMP + 1)
+                for i, t in zip(items, types)]
+
+    def _number_from_text(self, e: exp.Expression, number: InfaType) -> str:
+        """The number the database turns the text `e` into when comparing it
+        with a `number`.  Only literals are converted: for other text the
+        conversion (and whether it fails) depends on the data."""
+        if isinstance(e, exp.Literal) and e.is_string:
+            text = e.this.strip()
+            # T-SQL converts the text to the number's type: '1.0' does not convert to an int
+            integral_only = self.dialect == "tsql" and number.is_integral
+            if _NUMERIC_TEXT.fullmatch(text) and not (integral_only and "." in text):
+                return format(Decimal(text), "f")
+            raise UnsupportedSqlError(f"The text '{e.this}' is compared with a number but does not convert to "
+                                      f"one exactly; write it as a number literal")
+        raise UnsupportedSqlError(f"{e.sql()} is text compared with a number, which relies on an implicit "
+                                  f"conversion; CAST one side explicitly")
 
     # ------------------------------------------------------------------
     # Type inference
@@ -1006,6 +1075,11 @@ class ExpressionTranslator:
             return target
         if isinstance(e, (exp.TimeStrToTime, exp.TsOrDsToDate, exp.TsOrDsToTimestamp, exp.TsOrDsToDatetime)):
             return dt.DATETIME
+        if isinstance(e, exp.ToChar):
+            source = self._type(e.this)
+            if source is None or source.is_string:
+                return source
+            return dt.string(source.precision + 1) if source.is_numeric else dt.STRING_DEFAULT  # digits and sign
         if isinstance(e, (exp.Upper, exp.Lower, exp.Initcap, exp.Trim, exp.Replace)):
             base = self._type(e.this) or dt.STRING_DEFAULT
             return base if base.is_string else dt.STRING_DEFAULT
