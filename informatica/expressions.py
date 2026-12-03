@@ -18,6 +18,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Callable, Mapping
 
 from sqlglot import exp
+from sqlglot.dialects.dialect import Dialect
 
 from informatica import datatypes as dt
 from informatica.datatypes import InfaType
@@ -579,11 +580,11 @@ class ExpressionTranslator:
         if isinstance(e, exp.AggFunc):
             return self._aggregate_function(e, None)
 
+        call = self._passthrough_call(e)
+        if call is not None:
+            return self._func(*call)
         if isinstance(e, exp.Anonymous):
-            name = str(e.this).upper()
-            if name in _PASSTHROUGH_FUNCTIONS:
-                return self._func(name, *e.expressions)
-            raise UnsupportedSqlError(f"Function {name}() has no known Informatica equivalent")
+            raise UnsupportedSqlError(f"Function {str(e.this).upper()}() has no known Informatica equivalent")
         if isinstance(e, exp.Window):
             raise UnsupportedSqlError(f"Unsupported window function: {e.sql()}")
         if isinstance(e, (exp.Subquery, exp.Exists, exp.Select)):
@@ -1131,9 +1132,30 @@ class ExpressionTranslator:
             return self._type(e.this)
         if isinstance(e, (exp.Median, exp.Stddev, exp.StddevSamp, exp.Variance, exp.WithinGroup)):
             return dt.DOUBLE
-        if isinstance(e, exp.Anonymous):
-            return self._passthrough_type(str(e.this).upper(), list(e.expressions))
+        call = self._passthrough_call(e)
+        if call is not None:
+            return self._passthrough_type(call[0], list(call[1:]))
         return dt.STRING_DEFAULT
+
+    def _passthrough_call(self, e: exp.Expression) -> tuple | None:
+        """(NAME, *args) when `e` is an Informatica function written directly
+        in the SQL.  Most arrive as exp.Anonymous; DECODE (every dialect) and
+        Oracle's TO_DATE are parsed by sqlglot into nodes of their own."""
+        if isinstance(e, exp.Anonymous):
+            name = str(e.this).upper()
+            return (name, *e.expressions) if name in _PASSTHROUGH_FUNCTIONS else None
+        if isinstance(e, exp.DecodeCase):
+            return ("DECODE", *e.expressions)
+        if isinstance(e, exp.StrToDate) and self.dialect == "oracle":
+            if e.args.get("format") is None:
+                # Oracle then reads the text with the session's NLS_DATE_FORMAT.
+                raise UnsupportedSqlError(f"TO_DATE without a format depends on the session's NLS_DATE_FORMAT; "
+                                          f"give the format explicitly: {e.sql(dialect='oracle')}")
+            # sqlglot converted the Oracle format to strftime; convert it back
+            # (Informatica's date formats are Oracle's).
+            fmt = Dialect.get_or_raise("oracle").generator().format_time(e)   # quoted SQL literal
+            return ("TO_DATE", e.this, exp.Literal.string(fmt[1:-1].replace("''", "'")))
+        return None
 
     def _passthrough_type(self, name: str, args: list[exp.Expression]) -> InfaType | None:
         """Result type of an Informatica function written directly in the SQL."""

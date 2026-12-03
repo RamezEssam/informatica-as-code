@@ -89,6 +89,97 @@ def _has_subquery(e: exp.Expression) -> bool:
     return e.find(exp.Select, exp.Subquery, exp.Exists) is not None
 
 
+def _eliminate_join_marks(tree: exp.Expression) -> None:
+    """Rewrite Oracle's (+) outer joins into explicit LEFT JOINs.
+
+    Runs on the qualified tree (every column names its table alias).  In
+    each query block, the WHERE conditions holding (+) columns of a table
+    become the ON clause of a LEFT JOIN of that table; the block's other
+    tables keep their comma joins and WHERE conditions, which then apply
+    after the outer join as they do in Oracle.  Uses Oracle cannot give a
+    meaning to, or that have none in a mapping, are rejected.
+    """
+    blocks: list[exp.Select] = []
+    for column in tree.find_all(exp.Column):
+        if not column.args.get("join_mark"):
+            continue
+        select = column.find_ancestor(exp.Select)
+        where = column.find_ancestor(exp.Where)
+        if select is None or where is None or where.parent is not select:
+            raise UnsupportedSqlError(f"(+) is only supported in WHERE conditions: {column.sql(dialect='oracle')}")
+        if not any(select is b for b in blocks):
+            blocks.append(select)
+    for select in blocks:
+        _rewrite_join_marks(select)
+
+
+def _rewrite_join_marks(select: exp.Select) -> None:
+    def marked(term: exp.Expression) -> list[exp.Column]:
+        return [c for c in term.find_all(exp.Column) if c.args.get("join_mark")]
+
+    from_key = "from_" if select.args.get("from_") is not None else "from"
+    from_ = select.args.get(from_key)
+    joins = list(select.args.get("joins") or [])
+    for join in joins:
+        if any(join.args.get(k) for k in ("on", "using", "side", "kind", "method")):
+            raise UnsupportedSqlError(f"(+) cannot be combined with JOIN syntax in the same query; write the "
+                                      f"outer join as LEFT JOIN ... ON instead: {join.sql(dialect='oracle')}")
+    items = [from_.this] + [j.this for j in joins]
+    aliases = [item.alias_or_name.lower() for item in items]
+
+    on_terms: dict[str, list[exp.Expression]] = {}
+    depends: dict[str, set[str]] = {}
+    remaining: list[exp.Expression] = []
+    for term in _conjuncts(select.args["where"].this):
+        columns = marked(term)
+        if not columns:
+            remaining.append(term)
+            continue
+        if term.find(exp.Or, exp.In) is not None or _has_subquery(term):
+            raise UnsupportedSqlError(f"A condition with (+) cannot use OR, IN or a subquery: {term.sql(dialect='oracle')}")
+        tables = {c.table for c in columns}
+        if len(tables) > 1:
+            raise UnsupportedSqlError(f"(+) marks columns of more than one table in one condition: {term.sql(dialect='oracle')}")
+        table = tables.pop()
+        refs = {c.table for c in term.find_all(exp.Column)}
+        if not refs <= set(aliases):
+            raise UnsupportedSqlError(f"(+) conditions on a column of an outer query are not supported: "
+                                      f"{term.sql(dialect='oracle')}")
+        for column in columns:
+            column.set("join_mark", False)
+        on_terms.setdefault(table, []).append(term)
+        depends.setdefault(table, set()).update(refs - {table})
+
+    for table, deps in depends.items():
+        if not deps:
+            raise UnsupportedSqlError(f"The (+) conditions on {table} do not join it to another table: "
+                                      f"{_and(on_terms[table]).sql(dialect='oracle')}")
+
+    # Preserved tables first (in their written order), then each outer-joined
+    # table once every table its conditions reference is joined.
+    order = [a for a in aliases if a not in on_terms]
+    pending = [a for a in aliases if a in on_terms]
+    while pending:
+        ready = next((a for a in pending if depends[a] <= set(order)), None)
+        if ready is None:
+            raise UnsupportedSqlError(f"The (+) conditions outer-join {', '.join(pending)} to each other in a "
+                                      "circle; at least one table must be preserved")
+        order.append(ready)
+        pending.remove(ready)
+
+    item_of = dict(zip(aliases, items))
+    new_joins = []
+    for alias in order[1:]:
+        item = item_of[alias].pop()
+        if alias in on_terms:
+            new_joins.append(exp.Join(this=item, on=_and(on_terms[alias]), side="LEFT"))
+        else:
+            new_joins.append(exp.Join(this=item))
+    select.set(from_key, exp.From(this=item_of[order[0]].pop()))
+    select.set("joins", new_joins)
+    select.set("where", exp.Where(this=_and(remaining)) if remaining else None)
+
+
 def _is_agg(e: exp.Expression) -> bool:
     if isinstance(e, exp.WithinGroup):
         return True
@@ -324,6 +415,7 @@ class MappingCompiler:
         # on lower-case names and resolves real names through the catalog.
         for ident in tree.find_all(exp.Identifier):
             ident.set("this", ident.this.lower())
+        _eliminate_join_marks(tree)
         return tree
 
     def _warn(self, message: str) -> None:

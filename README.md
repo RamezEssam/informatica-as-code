@@ -76,6 +76,14 @@ SQL Server functions and syntax that translate:
 
 Oracle's `TO_CHAR(x)` without a format translates when `x` is text (it is returned as is) or an integer;
 `TO_CHAR` of a fractional number or a date without a format, and `TO_CHAR` with a format, are rejected.
+`TO_DATE(x, 'format')` keeps its format; `TO_DATE(x)` without one is rejected (it depends on `NLS_DATE_FORMAT`).
+
+Oracle `(+)` outer joins in the WHERE clause of comma joins become Joiners exactly like `LEFT JOIN ... ON`:
+the conditions holding `(+)` columns of a table form its join condition (a `(+)` filter such as
+`b.KIND(+) = 'X'` filters that table before the join), and the other WHERE conditions apply after the join, as
+in Oracle. A table may be outer-joined to several others. Rejected: `(+)` mixed with `JOIN` syntax in the same
+query block, `(+)` conditions using `OR`, `IN` or a subquery, `(+)` outside WHERE, `(+)` conditions that do
+not join the table to another one, and tables outer-joined to each other in a circle.
 
 A number compared with a text literal (`num_col = '11'`, `IN ('1', '2')`, `BETWEEN`, `CASE num_col WHEN '7'`)
 compares with the number the literal stands for, as the databases do; in `tsql` the literal must also convert to
